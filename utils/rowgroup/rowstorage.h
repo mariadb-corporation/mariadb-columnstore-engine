@@ -97,7 +97,13 @@ class RowAggStorage
    */
   std::unique_ptr<RGData> getNextRGData();
 
-  /** @brief TODO
+  /** @brief Remove last RGData from in-memory storage or disk.
+   * Iterates over all generations on disk if available.
+   * @returns True if RGData is returned in parameter or false if no more RGDatas can be returned.
+   */
+  bool getNextOutputRGData(std::unique_ptr<RGData>& rgdata);
+
+  /** @brief Merge generations together
    *
    * @param mergeFunc
    * @param rowOut
@@ -282,13 +288,10 @@ class RowAggStorage
    */
   void startNewGeneration();
 
-  /** @brief Finalize only: evict RGDatas of both generations until free memory is back to target.
-   * @param target(in)         free memory to keep, computed once per round in finalize()
-   * @param prevStorage(in)    previous-generation storage being merged
-   * @param prevKeyStorage(in) its key storage (the same as prevStorage without external keys)
+  /** @brief Finalize only: evict current-generation RGDatas until free memory is back to target.
+   * @param target(in) free memory to keep, computed once per round in finalize()
    */
-  void keepFinalizeMemoryBounded(int64_t target, RowGroupStorage* prevStorage,
-                                 RowGroupStorage* prevKeyStorage);
+  void keepFinalizeMemoryBounded(int64_t target);
 
   /** @brief Save internal info data on disk */
   void dumpInternalData() const;

@@ -61,6 +61,7 @@
 namespace rowgroup
 {
 const int16_t rgCommonSize = 8192;
+using RGDataSizeType = uint64_t;
 
 /*
     The RowGroup family of classes encapsulate the data moved through the
@@ -2135,6 +2136,16 @@ inline void RGData::getRow(uint32_t num, Row* row)
   uint32_t size = row->getSize();
   row->setData(
       Row::Pointer(&rowData[RowGroup::getHeaderSize() + (num * size)], strings.get(), userDataStore.get()));
+}
+
+inline uint64_t rowGidRidToIdx(uint64_t gid, uint32_t rid, uint32_t maxRows)
+{
+  return gid * maxRows + rid;
+}
+
+inline std::pair<uint64_t, uint64_t> rowIdxToGidRid(uint64_t idx, uint32_t maxRows)
+{
+  return {idx / maxRows, idx % maxRows};
 }
 
 }  // namespace rowgroup
