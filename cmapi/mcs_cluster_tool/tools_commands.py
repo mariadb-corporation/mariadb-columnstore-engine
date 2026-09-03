@@ -1,7 +1,6 @@
 import logging
 import os
 import secrets
-import shlex
 import sys
 import time
 from datetime import datetime, timedelta
@@ -27,10 +26,13 @@ from cmapi_server.constants import (
 from cmapi_server.controllers.api_clients import (
     ClusterControllerClient, NodeControllerClient
 )
-from cmapi_server.exceptions import CEJError
+from cmapi_server.exceptions import CEJError, CMAPIBasicError
 from cmapi_server.handlers.cej import CEJPasswordHandler
-from cmapi_server.helpers import get_active_nodes, get_cej_info, get_config_parser, get_current_key
+from cmapi_server.helpers import (
+    get_active_nodes, get_config_parser, get_current_key, run_cej_query,
+)
 from cmapi_server.managers.transaction import TransactionManager
+from cmapi_server.managers.upgrade.preinstall import PreInstallManager
 from cmapi_server.managers.upgrade.utils import ComparableVersion
 from cmapi_server.process_dispatchers.base import BaseDispatcher
 from mcs_cluster_tool.constants import MCS_COLUMNSTORE_REVIEW_SH
@@ -39,10 +41,14 @@ from mcs_cluster_tool.helpers import cook_sh_arg
 from mcs_cluster_tool.install_es_helpers import (
     INSTALL_ES_CMAPI_UPGRADE_SLEEP,
     INSTALL_ES_LONG_TRANSACTION_TIMEOUT,
+    Precheck,
+    build_node_client,
     build_node_status_table,
     call_upgrade_agents_on_all_nodes,
     get_current_versions,
+    is_same_host,
     run_node_step_on_cluster,
+    run_prechecks,
     setup_install_es_logging,
     stop_upgrade_agents_on_cluster,
     validate_cej_preupgrade,
@@ -539,104 +545,67 @@ def healthcheck():
     raise typer.Exit(code=0)
 
 
-def precheck_replication(active_nodes: list, console: Console) -> bool:
+def precheck_replication(active_nodes: list) -> None:
     """Check MariaDB replication status on non-primary nodes before install_es.
 
-    Returns True if the precheck passed or was skipped (single-node cluster).
-    Returns False if replication issues are detected on any replica node.
+    Each node checks its own replication status locally via its CMAPI
+    (/node/replica-status), because the CEJ user is usually allowed to log
+    in from the local host only. Skipped for single-node clusters.
+
+    :param active_nodes: active nodes from Columnstore.xml
+    :raises CMAPIBasicError: if status can't be retrieved from any replica
+                             node or replication issues are detected
     """
     from mcs_node_control.models.node_config import NodeConfig
 
     if len(active_nodes) <= 1:
-        console.print(
-            '[yellow]Single-node cluster detected. Skipping replication precheck.[/yellow]'
-        )
-        return True
+        logger.info('Single-node cluster detected. Skipping replication precheck.')
+        return
 
-    nc = NodeConfig()
-    root = nc.get_current_config_root()
+    root = NodeConfig().get_current_config_root()
     primary_node_el = root.find('./PrimaryNode')
     primary_node = primary_node_el.text if primary_node_el is not None else None
-
-    try:
-        _, port, username, password = get_cej_info(root)
-    except CEJError as exc:
-        console.print(
-            f'[yellow]Replication precheck skipped: cannot read CEJ credentials: {exc.message}[/yellow]'
+    if not primary_node:
+        raise CMAPIBasicError(
+            'Cannot check replication status: PrimaryNode is not set in '
+            'Columnstore.xml.'
         )
-        return True
 
-    non_primary_nodes = [n for n in active_nodes if n != primary_node]
-    if not non_primary_nodes:
-        console.print(
-            '[yellow]No non-primary nodes identified for replication precheck.[/yellow]'
+    non_primary_nodes = [
+        n for n in active_nodes if not is_same_host(n, primary_node)
+    ]
+    if len(non_primary_nodes) == len(active_nodes):
+        raise CMAPIBasicError(
+            f'Cannot check replication status: PrimaryNode {primary_node!r} '
+            f'from Columnstore.xml does not match any active node '
+            f'({", ".join(active_nodes)}).'
         )
-        return True
 
-    console.print('Checking replication status on non-primary nodes...')
     issues = []
     for node in non_primary_nodes:
-        cmd = (
-            f'MYSQL_PWD={shlex.quote(password)} /usr/bin/mariadb -h {shlex.quote(node)}'
-            f' -P {shlex.quote(str(port))}'
-            f' -u {shlex.quote(username)}'
-            f' --password={shlex.quote(password)}'
-            f' -sN -e "SHOW REPLICA STATUS\\G;"'
-        )
-        success, output = BaseDispatcher.exec_command(cmd)
-
-        if not success:
-            issues.append(f'Node {node}: failed to connect or run SHOW REPLICA STATUS')
+        try:
+            status = build_node_client(
+                node, request_timeout=REQUEST_TIMEOUT
+            ).get_replica_status()
+        except CMAPIBasicError as exc:
+            issues.append(f'Node {node}: {exc.message}')
             continue
-
-        if not output.strip():
-            console.print(
-                f'[yellow]  Node {node}: replication not configured (empty replica status)[/yellow]'
-            )
+        if not status.get('configured'):
+            logger.info('Node %s: replication not configured.', node)
             continue
-
-        # Parse vertical output lines of the form "             Field: Value"
-        fields: dict = {}
-        for line in output.splitlines():
-            if ':' in line:
-                key, _, val = line.partition(':')
-                fields[key.strip()] = val.strip()
-
-        io_running = fields.get('Replica_IO_Running') or fields.get('Slave_IO_Running', '')
-        sql_running = fields.get('Replica_SQL_Running') or fields.get('Slave_SQL_Running', '')
-        last_io_error = fields.get('Last_IO_Error', '')
-        last_sql_error = fields.get('Last_SQL_Error', '')
-        seconds_behind = (
-            fields.get('Seconds_Behind_Master') or fields.get('Seconds_Behind_Source', '')
-        )
-
-        node_issues = []
-        if io_running.lower() != 'yes':
-            node_issues.append(f'IO thread not running (status: {io_running!r})')
-        if sql_running.lower() != 'yes':
-            node_issues.append(f'SQL thread not running (status: {sql_running!r})')
-        if last_io_error:
-            node_issues.append(f'IO error: {last_io_error}')
-        if last_sql_error:
-            node_issues.append(f'SQL error: {last_sql_error}')
-        if seconds_behind and seconds_behind not in ('NULL', '0'):
-            node_issues.append(f'Replication lag: {seconds_behind}s behind source')
-
-        if node_issues:
-            issues.append(f'Node {node}: ' + '; '.join(node_issues))
+        if status.get('issues'):
+            issues.append(f'Node {node}: ' + '; '.join(status['issues']))
         else:
-            console.print(
-                f'[green]  Node {node}: replication OK '
-                f'(IO: {io_running}, SQL: {sql_running})[/green]'
+            logger.info(
+                'Node %s: replication OK (IO: %s, SQL: %s)',
+                node, status.get('io_running'), status.get('sql_running'),
             )
 
     if issues:
-        console.print('[yellow]Replication precheck warnings:[/yellow]')
-        for issue in issues:
-            console.print(f'[yellow]  - {issue}[/yellow]')
-        return False
-
-    return True
+        raise CMAPIBasicError(
+            'Replication issues detected (upgrading may cause data loss or '
+            'a broken cluster):\n' + '\n'.join(f'  - {i}' for i in issues)
+        )
 
 
 @handle_output
@@ -727,19 +696,54 @@ def install_es(
         else:
             post_output.append(msg)
 
-    # Pre-upgrade check: make sure CEJ (Cross-Engine Join) credentials are
-    # valid before touching anything. Newer versions refuse to start the
-    # cluster with broken/empty CEJ credentials, so a currently-working
-    # installation with invalid credentials must be fixed before upgrading.
-    validate_cej_preupgrade(console)
+    # Prechecks: fail fast, before anything in the cluster is touched.
+    # Non-interactive only: the live progress bar must be stopped before any
+    # typer.confirm() prompt.
+    prechecks = [
+        # Newer versions refuse to start the cluster with broken/empty CEJ
+        # credentials, so a currently-working installation with invalid
+        # credentials must be fixed before upgrading.
+        Precheck(
+            'Validating Cross-Engine Join credentials...',
+            'Cross-Engine Join credentials are valid',
+            lambda: validate_cej_preupgrade(console),
+        ),
+        Precheck(
+            'Validating ES token and target version...',
+            'ES token and target version are valid',
+            lambda: validate_es_token_and_version(
+                node_api_client, token, target_version, console
+            ),
+            name='target_version',
+        ),
+        Precheck(
+            'Checking gtid_strict_mode...',
+            'gtid_strict_mode is disabled',
+            PreInstallManager.check_gtid_strict_mode,
+        ),
+        Precheck(
+            'Checking installed MariaDB plugins...',
+            'No plugins blocking auto-upgrade found',
+            PreInstallManager.check_installed_plugins,
+        ),
+        Precheck(
+            'Retrieving currently installed versions...',
+            'Currently installed versions retrieved',
+            lambda: get_current_versions(
+                cluster_api_client, console, ignore_mismatch
+            ),
+            name='versions',
+        ),
+        Precheck(
+            'Checking replication status...',
+            'Replication status checked',
+            lambda: precheck_replication(active_nodes),
+        ),
+    ]
+    precheck_results = run_prechecks(console, prechecks)
+    target_version = precheck_results['target_version']
+    versions = precheck_results['versions']
 
-    # Validate token and resolve target version
-    target_version = validate_es_token_and_version(
-        node_api_client, token, target_version, console
-    )
-
-    # Retrieve current versions (handles mismatch display)
-    versions = get_current_versions(cluster_api_client, console, ignore_mismatch)
     mdb_curr_ver = versions['server_version']
     mcs_curr_ver = versions['columnstore_version']
     cmapi_curr_ver = versions['cmapi_version']
@@ -750,17 +754,6 @@ def install_es(
     table = Table('ES version', 'Columnstore version', 'CMAPI version')
     table.add_row(mdb_curr_ver, mcs_curr_ver, cmapi_curr_ver)
     console.print(table)
-
-    replication_ok = precheck_replication(active_nodes, console)
-    if not replication_ok:
-        proceed = typer.confirm(
-            'Replication issues detected on one or more nodes. '
-            'Proceeding may cause data loss or a broken cluster. Continue anyway?',
-            prompt_suffix=' ',
-            default=False,
-        )
-        if not proceed:
-            raise typer.Exit(code=1)
 
     is_downgrade = False
     if mdb_curr_ver_comp == mdb_target_ver_comp:

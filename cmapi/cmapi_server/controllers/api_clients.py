@@ -449,6 +449,15 @@ class NodeControllerClient(BaseClient):
             'GET', 'is-process-running', {'process_name': process_name, **(extra or {})}
         )
 
+    def get_replica_status(
+        self, extra: Optional[Dict[str, Any]] = None
+    ) -> Union[Dict[str, Any], Dict[str, str]]:
+        """Get MariaDB replication status of a node (checked on that node).
+
+        :return: The response from the API.
+        """
+        return self._request('GET', 'replica-status', extra)
+
     def repo_pkg_versions(
         self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
