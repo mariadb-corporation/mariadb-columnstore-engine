@@ -1823,8 +1823,12 @@ void RowAggStorage::dump()
 
   constexpr int64_t freeMemLimit = 50LL * 1024LL * 1024LL;
 
+  // Keep room for one more input batch: fNumOfInputRGPerThread rowgroups whose rows may all be new
+  // groups, each needing an output row and a hash bucket. Acquires are not strict with disk
+  // aggregation on, so this loop is what keeps the aggregation within its memory limit.
   const auto rgSize = getMaxRGDataSize();
-  const int64_t leaveFree = std::max(RGDataSizeType(freeMemLimit), fNumOfInputRGPerThread * rgSize * getBucketSize());
+  const int64_t leaveFree =
+      std::max<int64_t>(freeMemLimit, fNumOfInputRGPerThread * rgSize + fMaxRows * getBucketSize());
   uint64_t freeAttempts{0};
   int64_t freeMem = 0;
   bool hasEvictedRG = false;
