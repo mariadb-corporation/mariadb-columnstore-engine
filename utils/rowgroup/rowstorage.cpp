@@ -1598,6 +1598,7 @@ class RowGroupStorage
   DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
   std::optional<allocators::CountingAllocator<RGDataBufType>> fAllocator{};
   RGDataSizeType fMaxRGDataSize{0};
+  DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
 };
 
 /** @brief Internal data for the hashmap */
@@ -2047,7 +2048,6 @@ void RowAggStorage::dump()
     if (fExtKeys)
       success |= fKeysStorage->dump();
 
-    hasEvictedRG |= success;
     if (!success)
       break;
 
@@ -2066,6 +2066,7 @@ void RowAggStorage::dump()
 
   if (hasEvictedRG)
   {
+    noteSpill();
     fStorage->ensureRGDataPresence();
     if (fExtKeys)
     {
