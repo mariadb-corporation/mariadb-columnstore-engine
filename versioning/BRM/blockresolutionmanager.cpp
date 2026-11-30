@@ -37,6 +37,8 @@
 #include "vbbm.h"
 #include "exceptclasses.h"
 #include "slavecomm.h"
+#include "shmkeys.h"
+#include "brmshmimpl.h"
 #define BLOCKRESOLUTIONMANAGER_DLLEXPORT
 #include "blockresolutionmanager.h"
 #undef BLOCKRESOLUTIONMANAGER_DLLEXPORT
@@ -94,6 +96,16 @@ int BlockResolutionManager::saveState(string filename) throw()
      in full. */
   try
   {
+    /* Nothing in shared memory means there is nothing to save, and saving it
+       would overwrite the last good files with an empty BRM. Look before
+       touching anything: the ensureDataArea() calls below create segments, and
+       a root process would leave them owned by root. */
+    ShmKeys keys;
+
+    if (!BRMVersionedShmBase::hasPublishedData(keys.KEYRANGE_EXTENTMAP_BASE))
+      throw runtime_error("BlockResolutionManager::saveState(): the extent map is not in shared memory, "
+                          "nothing to save");
+
     vbbm.ensureDataArea();
     vss.ensureDataArea();
     copylocks.ensureDataArea();

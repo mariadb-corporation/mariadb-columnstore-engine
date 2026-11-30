@@ -408,6 +408,10 @@ def call_save_brm(path) -> bool:
     :param path: path to save_brm
     :rtype: Optional[str]
     """
+    # The container dispatcher runs everything as root and passes
+    # --no-check-user; under systemd the unit already runs as DEFAULT_USER.
+    if '--no-check-user' in sys.argv[1:]:
+        path = '--no-check-user ' + path
     return call_executable_with_params(SAVEBRM, path)
 
 

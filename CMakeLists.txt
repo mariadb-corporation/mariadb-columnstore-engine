@@ -26,6 +26,10 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/lib)
 
 # take a note, that install scripts are and services configurations are located oam/install_scripts/CMakeLists.txt
+# set some vars that are used either by scripts & code
+set(SHMEM_FILE_GLOB "MCS-shm-")
+set(DEFAULT_USER "mysql")
+set(DEFAULT_GROUP "mysql")
 
 set(WITH_COLUMNSTORE_LZ4
     AUTO

@@ -285,6 +285,7 @@ class BRMVersionedShmBase : public BRMShmImplParent
   void withdrawRead();
 
   int clear(unsigned newKey, off_t newSize) override;
+  static bool hasPublishedData(unsigned keyBase);
 
  protected:
   /// Whether the object in that slot can be written into again: nobody is

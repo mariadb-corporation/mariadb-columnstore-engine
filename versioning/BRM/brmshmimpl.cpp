@@ -913,6 +913,29 @@ uint64_t BRMVersionedShmBase::currentId() const
   return metadata()->currentDataAreaId.load(std::memory_order_acquire);
 }
 
+bool BRMVersionedShmBase::hasPublishedData(unsigned keyBase)
+{
+  try
+  {
+    bi::shared_memory_object shm(bi::open_only, ShmKeys::keyToName(keyBase + 1).c_str(), bi::read_only);
+    off_t curSize = 0;
+    shm.get_size(curSize);
+
+    if (curSize < static_cast<off_t>(MetadataAreaSize))
+      return false;
+
+    bi::mapped_region region(shm, bi::read_only);
+    auto* meta = static_cast<const ShmMetadata*>(region.get_address());
+
+    return meta->magic.load(std::memory_order_acquire) == ShmMetadata::MetadataMagic &&
+           meta->currentDataAreaId.load(std::memory_order_acquire) != 0;
+  }
+  catch (bi::interprocess_exception&)
+  {
+    return false;
+  }
+}
+
 /* Every slot's name plus the metadata area's, for destroy(). */
 void BRMVersionedShmBase::removeAllNames()
 {
