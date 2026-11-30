@@ -60,27 +60,6 @@ StringStore::~StringStore()
 {
 }
 
-// SipHash pieces.
-#define ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
-#define SIPROUND(v0,v1,v2,v3)                                                          \
-        do {                                                                           \
-                v0 += v1;                                                              \
-                v1 = ROTL(v1, 13);                                                     \
-                v1 ^= v0;                                                              \
-                v0 = ROTL(v0, 32);                                                     \
-                v2 += v3;                                                              \
-                v3 = ROTL(v3, 16);                                                     \
-                v3 ^= v2;                                                              \
-                v0 += v3;                                                              \
-                v3 = ROTL(v3, 21);                                                     \
-                v3 ^= v0;                                                              \
-                v2 += v1;                                                              \
-                v1 = ROTL(v1, 17);                                                     \
-                v1 ^= v2;                                                              \
-                v2 = ROTL(v2, 32);                                                     \
-        } while (0)
-
-
 uint64_t StringStore::storeString(const uint8_t* data, uint32_t len)
 {
   // trivial case.
@@ -92,79 +71,83 @@ uint64_t StringStore::storeString(const uint8_t* data, uint32_t len)
 
   if (fUseStoreStringMutex)
     lk.lock();
-#if 0
+
+  if (fCBTree.size() < 1) // tree is empty.
+  {
+    uint64_t ofs = storeStringAlloc(data, len);
+    fCBTree.push_back(CBNode(ofs));
+    return ofs;
+  }
+  uint32_t nodeIndex = 0; // root.
+  for( ; nodeIndex < fCBTree.size() && fCBTree[nodeIndex].isInternal(); )
+  {
+    uint32_t pos = fCBTree[nodeIndex].critBitPos;
+    uint16_t val = 0;
+    if (pos < len)
+    {
+      val = data[pos] + 1; // increment if it is the string data.
+    }
+    uint16_t masked = val & fCBTree[nodeIndex].critBitMask;
+    nodeIndex = fCBTree[nodeIndex].leftRight[masked != 0];
+  }
+  uint64_t storedOfs = fCBTree[nodeIndex].storedOfs;
+  uint32_t storedLen = getStringLength(storedOfs);
+  const uint8_t* storedData = getPointer(storedOfs);
+  if (storedLen == len && 0 == memcmp(data, storedData, len))
+  {
+    return storedOfs;
+  }
+  // here we are having not found same string.
+  // nodeIndex is at the node to split.
   uint64_t ofs = storeStringAlloc(data, len);
-  return ofs;
-#else
 
-  uint64_t to_hash = len;
-  to_hash <<= 32;
-  uint8_t bytes[4] = {0};
-  if (len == 1)
+  uint32_t pos;
+  uint16_t storedVal = 0, val = 0;
+  for (pos = 0; pos < std::min(storedLen, len); pos++)
   {
-    bytes[3] = bytes[0] = data[0];
-  }
-  else if (len > 1)
-  {
-    bytes[0] = data[0];
-    bytes[1] = data[1];
-    bytes[2] = data[len-2];
-    bytes[3] = data[len-1];
-  }
-  uint32_t bytes_word = *reinterpret_cast<uint32_t*>(bytes);
-  to_hash |= bytes_word;
-  uint64_t v0 = 0x736f6d6570736575UL, v1 = 0x646f72616e646f6dUL,
-           v2 = 0x6c7967656e657261UL, v3 = 0x7465646279746573UL;
-  // key is zeroes.
-
-  v3 ^= to_hash;
-  SIPROUND(v0,v1,v2,v3); // two compression rounds.
-  SIPROUND(v0,v1,v2,v3);
-  v0 ^= to_hash;
-
-  v2 ^= 0xff; // 64-bit value.
-  SIPROUND(v0,v1,v2,v3); // two finalization rounds.
-  SIPROUND(v0,v1,v2,v3);
-  uint64_t full_hash = v0^v1^v2^v3;
-
-  uint32_t ht_index = full_hash % LRUCount;
-
-  int lruPos;
-  for(lruPos = 0;lruPos < TinyLRU::size;lruPos ++)
-  {
-    if (fLRUs[ht_index].lru[lruPos].isEmpty())
+    val = data[pos] + 1;
+    storedVal = storedData[pos] + 1;
+    if (val != storedVal)
     {
       break;
     }
-    if (fLRUs[ht_index].lru[lruPos].hash != full_hash)
-    {
-      continue;
-    }
-    uint64_t ofs = fLRUs[ht_index].lru[lruPos].offset;
-    if (getStringLength(ofs) == len && 0 == memcmp(data, getPointer(ofs), len))
-    {
-      // bubble what was found is all the way down and what was before up one step.
-      for(int i=lruPos-1;i >= 0;i--)
-      {
-        std::swap(fLRUs[ht_index].lru[i], fLRUs[ht_index].lru[i+1]);
-      }
-      return ofs;
-    }
   }
-  // here we are having not found same string.
-  uint64_t ofs = storeStringAlloc(data, len);
-  if (lruPos >= TinyLRU::size)
+  if (val == storedVal) // one of two strings is complete prefix of another.
   {
-    lruPos --;
+    pos += 1;
+    val = 0;
+    if (pos < len)
+    {
+      val = data[pos] + 1;
+    }
+    storedVal = 0;
+    if (pos < storedLen)
+    {
+      storedVal = storedData[pos] + 1;
+    }
   }
-  fLRUs[ht_index].lru[lruPos] = Stored(ofs, full_hash);
-  // bubble what was recorded is all the way down and what was before up one step.
-  for(int i=lruPos-1;i >= 0;i--)
-  {
-    std::swap(fLRUs[ht_index].lru[i], fLRUs[ht_index].lru[i+1]);
-  }
+
+  idbassert(val != storedVal);
+
+  // here we have difference, let's compute mask.
+  uint16_t diffBits = val ^ storedVal;
+  uint16_t mask = 1;
+  for( ; (mask & diffBits) == 0; mask <<= 1) { }
+
+  idbassert(fCBTree.size() < std::numeric_limits<uint32_t>::max() - 2); // 2^31-1 different strings.
+
+  uint32_t oldIndex = fCBTree.size();
+  fCBTree.push_back(CBNode(storedOfs));
+
+  uint32_t newIndex = fCBTree.size();
+  fCBTree.push_back(CBNode(ofs));
+
+  uint32_t left = (mask & storedVal) ? newIndex : oldIndex;
+  uint32_t right = (mask & storedVal) ? oldIndex : newIndex;
+
+  fCBTree[nodeIndex] = CBNode(left, right, pos, mask);
+
   return ofs;
-#endif
 }
 
 uint64_t StringStore::storeStringAlloc(const uint8_t* data, uint32_t len)
