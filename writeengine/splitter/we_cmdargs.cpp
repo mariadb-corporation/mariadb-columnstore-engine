@@ -655,6 +655,7 @@ void WECmdArgs::parseCmdLineArgs(int argc, char** argv)
     usage();
     return;
   }
+
   if (vm.count("separator"))
   {
     auto value = vm["separator"].as<std::string>();

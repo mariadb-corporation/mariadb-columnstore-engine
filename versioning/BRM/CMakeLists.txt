@@ -66,14 +66,14 @@ columnstore_link(rollback ${ENGINE_LDFLAGS} ${ENGINE_OAM_LIBS} ${ENGINE_EXEC_LIB
 set(save_brm_SRCS save_brm.cpp)
 
 columnstore_executable(save_brm ${save_brm_SRCS})
-columnstore_link(save_brm ${ENGINE_LDFLAGS} ${ENGINE_OAM_LIBS} ${ENGINE_EXEC_LIBS} ${NETSNMP_LIBRARIES})
+columnstore_link(save_brm ${ENGINE_LDFLAGS} ${ENGINE_OAM_LIBS} ${ENGINE_EXEC_LIBS} ${NETSNMP_LIBRARIES} boost_program_options)
 
 # ########## next target ###############
 
 set(load_brm_SRCS load_brm.cpp)
 
 columnstore_executable(load_brm ${load_brm_SRCS})
-columnstore_link(load_brm ${ENGINE_LDFLAGS} ${ENGINE_OAM_LIBS} ${ENGINE_EXEC_LIBS} ${NETSNMP_LIBRARIES})
+columnstore_link(load_brm ${ENGINE_LDFLAGS} ${ENGINE_OAM_LIBS} ${ENGINE_EXEC_LIBS} ${NETSNMP_LIBRARIES} boost_program_options)
 
 columnstore_executable(mcs-load-em load_em.cpp)
 columnstore_link(
