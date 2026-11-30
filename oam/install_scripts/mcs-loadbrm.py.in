@@ -5,9 +5,11 @@ Works with python 3.4 and higher.
 import configparser
 import fcntl
 import glob
+import grp
 import json
 import logging
 import os
+import pwd
 import shutil
 import socket
 import ssl
@@ -499,9 +501,11 @@ if __name__ == '__main__':
             # BRM tool run as root (editem, dbrmctl) created on this node
             # since the last clearShm can't be removed by USER, and its
             # journal records fail to apply (MCOL-6672).
-            for shm_file in glob.glob('/dev/shm/MCS-shm-*'):
+            for shm_file in glob.glob('/dev/shm/@SHMEM_FILE_GLOB@*'):
                 try:
-                    shutil.chown(shm_file, USER, GROUP)
+                    uid = pwd.getpwnam(USER).pw_uid
+                    gid = grp.getgrnam(GROUP).gr_gid
+                    os.lchown(shm_file, uid, gid)
                 except FileNotFoundError:
                     pass
         try:
@@ -511,7 +515,9 @@ if __name__ == '__main__':
             # explicitly chowns segments.
             if use_systemd:
                 for shm_file in glob.glob('/dev/shm/@SHMEM_FILE_GLOB@*'):
-                    shutil.chown(shm_file, USER, GROUP)
+                    uid = pwd.getpwnam(USER).pw_uid
+                    gid = grp.getgrnam(GROUP).gr_gid
+                    os.lchown(shm_file, uid, gid)
         except subprocess.CalledProcessError as exc:
             logging.error('{} exits with {}.'.format(cmd, exc.returncode))
             sys.exit(1)

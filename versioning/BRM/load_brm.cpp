@@ -34,17 +34,14 @@ namespace bi = boost::interprocess;
 #include "IDBPolicy.h"
 #include "blockresolutionmanager.h"
 #include "shmkeys.h"
+#include "processuser.h"
+
+#include <boost/program_options.hpp>
+namespace po = boost::program_options;
 using namespace BRM;
 
 namespace
 {
-void usage()
-{
-  cout << "usage: load_brm [-fh] prefix" << endl << endl;
-  cout << "   -h display this help" << endl;
-  cout << "   -f possibly fix a corrupted Free List" << endl;
-}
-
 struct CtlShmImage
 {
   bi::interprocess_mutex controlFifoMutex;
@@ -54,37 +51,53 @@ struct CtlShmImage
 
 int main(int argc, char** argv)
 {
-  opterr = 0;
-  bool fflg = false;
+  string prefix;
 
-  int c;
+  po::options_description desc("usage: load_brm [options] prefix\n\nOptions");
+  desc.add_options()("help,h", "Display this help.")("fix-free-list,f", "Possibly fix a corrupted Free List.");
+  utils::addNoCheckUserOption(desc);
 
-  while ((c = getopt(argc, argv, "fh")) != EOF)
-    switch (c)
-    {
-      case 'f': fflg = true; break;
+  po::options_description hidden;
+  hidden.add_options()("prefix", po::value<string>(&prefix));
+  po::options_description all;
+  all.add(desc).add(hidden);
 
-      case 'h':
-      case '?':
-      default:
-        usage();
-        return (c == 'h' ? 0 : 1);
-        break;
-    }
+  po::positional_options_description pos;
+  pos.add("prefix", 1);
 
-  if ((argc - optind) != 1)
+  po::variables_map vm;
+
+  try
   {
-    usage();
+    po::store(po::command_line_parser(argc, argv).options(all).positional(pos).run(), vm);
+    po::notify(vm);
+  }
+  catch (po::error& e)
+  {
+    cerr << "load_brm: " << e.what() << endl << desc << endl;
     return 1;
   }
+
+  if (vm.count("help"))
+  {
+    cout << desc << endl;
+    return 0;
+  }
+
+  utils::requireDefaultUser(vm.count("no-check-user"), argv[0]);
+
+  if (prefix.empty())
+  {
+    cerr << desc << endl;
+    return 1;
+  }
+
+  const bool fflg = vm.count("fix-free-list");
 
   idbdatafile::IDBPolicy::configIDBPolicy();
 
   BlockResolutionManager brm;
   int err;
-  string prefix;
-
-  prefix = argv[optind];
   err = brm.loadState(prefix, fflg);
 
   if (err != 0)
