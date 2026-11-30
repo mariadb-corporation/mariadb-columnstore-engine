@@ -114,7 +114,6 @@ uint64_t StringStore::storeString(const uint8_t* data, uint32_t len)
   }
   if (val == storedVal) // one of two strings is complete prefix of another.
   {
-    pos += 1;
     val = 0;
     if (pos < len)
     {
