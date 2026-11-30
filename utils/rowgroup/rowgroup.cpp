@@ -306,10 +306,8 @@ void StringStore::clear()
   mem.swap(emptyv);
   longStrings.swap(emptyv2);
 
-  for(uint32_t i=0;i<LRUCount;i++)
-  {
-    fLRUs[i] = TinyLRU();
-  }
+  vector<CBNode> emptyTree;
+  swap(fCBTree, emptyTree);
 
   empty = true;
 }
