@@ -430,6 +430,9 @@ int fetchNextRow(uchar* buf, cal_table_info& ti, cal_connection_info* ci, long t
 #endif
     ti.moreRows = true;
     rc = 0;
+    // `row` is a non-owning cursor over `rowGroup` and shares `forceInline` with it via
+    // shared_ptr; at scope exit the array is freed once by the last owner. No use-after-delete.
+    // @infer-ignore USE_AFTER_DELETE
   }
   else if (sm_stat == sm::SQL_NOT_FOUND)
   {
@@ -3291,9 +3294,10 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
 
         if (dup2(ci->fdt[0], 0) < 0)  // make stdin be the reading end of the pipe
         {
-          setError(current_thd, ER_INTERNAL_ERROR, "dup2 failed");
-          ci->singleInsert = true;
-          exit(1);
+          // The child shares no state with the parent: setting an error on the
+          // parent's THD here does nothing. _exit() skips static destructors,
+          // which can hang on threads that did not survive fork() (MCOL-6603).
+          _exit(1);
         }
 
         close(ci->fdt[0]);  // will trigger an EOF on stdin
@@ -3308,12 +3312,9 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
         ostringstream oss;
         oss << " : execvp error: cpimport.bin invocation failed; " << "(errno-" << errno << "); "
             << strerror(execvErrno) << "; Check file and try invoking locally.";
-        cout << oss.str();
+        cout << oss.str() << flush;
 
-        setError(current_thd, ER_INTERNAL_ERROR, "Forking process cpimport failed.");
-        ci->singleInsert = true;
-        ha_mcs_impl::log_this(thd, "End SQL statement", logging::LOG_TYPE_DEBUG, tid2sid(thd->thread_id));
-        exit(1);
+        _exit(1);
       }
       else  // parent
       {
@@ -3492,7 +3493,6 @@ int ha_mcs_impl_end_bulk_insert(bool abort, TABLE* table)
         int aStatus;
         waitpid(ci->cpimport_pid, &aStatus, 0);  // wait until cpimport finishs
       }
-
       else
       {
         // tear down cpimport

@@ -38,11 +38,10 @@ AlterTableStatement::AlterTableStatement(QualifiedName* qName, AlterTableActionL
 AlterTableStatement::~AlterTableStatement()
 {
   delete fTableName;
-  AlterTableActionList::iterator itr;
 
-  for (itr = fActions.begin(); itr != fActions.end(); ++itr)
+  for (auto* action : fActions)
   {
-    delete *itr;
+    delete action;
   }
 }
 
@@ -114,11 +113,9 @@ AtaRenameColumn::~AtaRenameColumn()
   delete fNewType;
   delete fDefaultValue;
 
-  ColumnConstraintList::iterator itr;
-
-  for (itr = fConstraints.begin(); itr != fConstraints.end(); ++itr)
+  for (auto* constraint : fConstraints)
   {
-    delete *itr;
+    delete constraint;
   }
 }
 
@@ -185,10 +182,8 @@ std::ostream& AtaTableComment::put(std::ostream& os) const
 
 AtaAddColumns::~AtaAddColumns()
 {
-  ColumnDefList::iterator itr;
-
-  for (itr = fColumns.begin(); itr != fColumns.end(); itr++)
-    delete *itr;
+  for (auto* column : fColumns)
+    delete column;
 }
 
 AtaAddColumns::AtaAddColumns(TableElementList* tableElements)

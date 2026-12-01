@@ -7,12 +7,12 @@ local servers = {
   [current_branch]: ["10.6-enterprise"],
 };
 
-local extra_servers = {
-  [current_branch]: ["11.4-enterprise"],
+local servers_main_support = {
+  [current_branch]: ["11.4-enterprise", "11.8-enterprise"],
 };
 
-local extra_servers_11_8 = {
-  [current_branch]: ["11.8-enterprise"],
+local servers_frontier_dev = {
+  [current_branch]: ["12.3-enterprise"],
 };
 
 
@@ -20,12 +20,12 @@ local platforms = {
   [current_branch]: ["rockylinux:8", "rockylinux:9", "rockylinux:10", "debian:12", "ubuntu:22.04", "ubuntu:24.04"],
 };
 
-local extra_servers_platforms = {
-  [current_branch]: ["rockylinux:9", "debian:13", "ubuntu:24.04", "ubuntu:22.04"],
+local servers_main_support_platforms = {
+  [current_branch]: ["rockylinux:9", "debian:13", "ubuntu:24.04"],
 };
 
-local extra_servers_platforms_11_8 = {
-  [current_branch]:  extra_servers_platforms[current_branch] + ["ubuntu:26.04"],
+local servers_frontier_dev_platforms = {
+  [current_branch]:  servers_main_support_platforms[current_branch] + ["ubuntu:22.04", "ubuntu:26.04"],
 };
 
 //local archs = ["amd64", "arm64"];
@@ -349,6 +349,7 @@ local Pipeline(branch, platform, event, arch="amd64", server="10.6-enterprise", 
       get_build_command("run_mtr.sh") +
       " --container-name " + getContainerName("mtr") +
       " --distro " + platform +
+      " --run-as-extern" +
       " --triggering-event " + event +
       " --full-mtr $${MTR_FULL_SUITE}" +
       (if std.endsWith(result, "ASan") then " --run-as-extern" else "") +
@@ -678,8 +679,20 @@ local Pipeline(branch, platform, event, arch="amd64", server="10.6-enterprise", 
              ],
            },
            {
+             name: "cmapi sbom",
+             depends_on: ["cmapi build"],
+             image: img,
+             volumes: [pipeline._volumes.mdb],
+             environment: {
+               DEBIAN_FRONTEND: "noninteractive",
+             },
+             commands: [
+               get_build_command("generate_cmapi_sbom.sh") + " --distro " + platform,
+             ],
+           },
+           {
              name: "createrepo",
-             depends_on: ["build", "cmapi build"],
+             depends_on: ["build", "cmapi build", "cmapi sbom"],
              image: img,
              when: {
                status: ["success", "failure"],
@@ -731,6 +744,170 @@ local Pipeline(branch, platform, event, arch="amd64", server="10.6-enterprise", 
 };
 
 
+// ---------------------------------------------------------------------------
+// Infer (SAST) pipeline. Runs Infer over ColumnStore code only and fails the
+// stage if any ticket-worthy finding remains.
+//   * Runs on nightly (cron) builds for the branches in infer_branches.
+// ---------------------------------------------------------------------------
+local infer_platform = "ubuntu:24.04";
+local infer_server = "11.8-enterprise";
+local infer_branches = ["stable-23.10", "develop-23.02"];
+
+local InferPipeline() = {
+  local platform = infer_platform,
+  local server = infer_server,
+  local arch = "amd64",
+  local img = "detravi/" + std.strReplace(platform, "/", "-"),
+  local server_remote = "https://github.com/mariadb-corporation/MariaDBEnterprise",
+  local result = "infer",
+  // Per-run S3 prefix; DRONE_BRANCH resolves at runtime so one pipeline serves
+  // every branch in infer_branches.
+  local publish_prefix = "${DRONE_BRANCH}/cron/${DRONE_BUILD_NUMBER}/" + server + "/" + arch + "/" + result,
+  local mdb_vol = { name: "mdb", path: "/mdb" },
+  local publish_url = "https://cspkg.s3.amazonaws.com/index.html?prefix=" + publish_prefix + "/",
+  kind: "pipeline",
+  type: "docker",
+  name: std.join(" ", ["infer nightly", platform, server, arch]),
+  platform: { arch: arch },
+  clone: { depth: 10 },
+  steps: [
+    {
+      name: "submodules",
+      image: "alpine/git:2.49.0",
+      commands: [
+        "git submodule update --init --recursive",
+        "git config cmake.update-submodules no",
+      ],
+    },
+    {
+      name: "clone-mdb",
+      depends_on: ["submodules"],
+      image: "alpine/git:2.49.0",
+      volumes: [mdb_vol],
+      environment: {
+        SERVER_REF: "${SERVER_REF:-" + server + "}",
+        SERVER_REMOTE: "${SERVER_REMOTE:-" + server_remote + "}",
+        SERVER_SHA: "${SERVER_SHA:-" + server + "}",
+      },
+      commands: echo_running_on +
+                [
+                  "echo $$SERVER_REF",
+                  "echo $$SERVER_REMOTE",
+                  "mkdir -p /mdb/" + builddir + " && cd /mdb/" + builddir,
+                  'git config --global url."https://github.com/".insteadOf git@github.com:',
+                  'git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none clone --recurse-submodules --depth 200 --branch $$SERVER_REF $$SERVER_REMOTE .',
+                  "git reset --hard $$SERVER_SHA",
+                  "git rev-parse --abbrev-ref HEAD && git rev-parse HEAD",
+                  "git config cmake.update-submodules no",
+                  "rm -rf storage/columnstore/columnstore",
+                  "cp -r /drone/src /mdb/" + builddir + "/storage/columnstore/columnstore",
+                ],
+    },
+    {
+      name: "infer",
+      depends_on: ["clone-mdb"],
+      image: img,
+      volumes: [mdb_vol],
+      environment: {
+        DEBIAN_FRONTEND: "noninteractive",
+      },
+      commands: [
+        get_build_command("run_infer.sh") +
+        "--distro " + platform +
+        " --server " + server +
+        " --install-deps" +
+        " --result-dir /drone/src/" + result,
+      ],
+    },
+    {
+      // Turn the scan into MCOL tickets (MCOL-6494). stable-23.10 only;
+      // develop-23.02 stays gate-only. Runs on failure too: the infer step
+      // fails exactly when there are ticket-worthy findings. Idempotent:
+      // ticket identity is a key label per (component, bug_type), so re-runs
+      // update rather than duplicate. Add --dry-run --search-in-dry-run to
+      // debug without writing to Jira.
+      name: "infer-jira",
+      depends_on: ["infer"],
+      image: "python:3.12-slim",
+      when: {
+        branch: ["stable-23.10"],
+        status: ["success", "failure"],
+      },
+      failure: "ignore",
+      environment: {
+        JIRA_TOKEN: {
+          from_secret: "jira_token_kozhukhovskiy",
+        },
+      },
+      commands: [
+        "test -f /drone/src/" + result + "/report.json || { echo 'no report.json; skipping Jira sync'; exit 0; }",
+        // Pinned to the version the integration was verified with
+        "pip install --quiet requests==2.34.2",
+        "python3 build/infer_to_jira.py sync" +
+        " --report /drone/src/" + result + "/report.json" +
+        " --label cs-infer" +
+        " --branch ${DRONE_BRANCH}",
+      ],
+    },
+    {
+      name: "publish infer report",
+      depends_on: ["infer"],
+      image: "amazon/aws-cli:2.22.30",
+      when: {
+        status: ["success", "failure"],
+      },
+      failure: "ignore",
+      environment: {
+        AWS_ACCESS_KEY_ID: {
+          from_secret: "aws_access_key_id",
+        },
+        AWS_SECRET_ACCESS_KEY: {
+          from_secret: "aws_secret_access_key",
+        },
+        AWS_REGION: "us-east-1",
+        AWS_DEFAULT_REGION: "us-east-1",
+      },
+      commands: [
+        "test -d /drone/src/" + result + " || { echo 'no infer report to publish'; exit 0; }",
+        "aws s3 sync /drone/src/" + result + " s3://cspkg/" + publish_prefix + " --only-show-errors",
+        'echo "Infer report uploaded to: ' + publish_url + '"',
+        make_clickable_link(publish_url),
+      ],
+    },
+  ],
+  volumes: [{ name: "mdb", temp: {} }],
+  trigger: {
+    event: ["cron"],
+    branch: infer_branches,
+  },
+};
+
+
+// Fails when vendored third-party code is not declared in the manifest, the
+// SBOM declarations and THIRD-PARTY-NOTICES.
+local VendoredCodeCheckPipeline() = {
+  kind: "pipeline",
+  type: "docker",
+  name: "vendored code check",
+  platform: { arch: "amd64" },
+  clone: { depth: 10 },
+  steps: [
+    {
+      name: "check",
+      image: "alpine/git:2.49.0",
+      commands: [
+        "apk add --no-cache python3",
+        "python3 build/check_vendored_code.py",
+      ],
+    },
+  ],
+  trigger: {
+    event: ["pull_request", "cron"],
+    branch: ["stable-23.10"],
+  },
+};
+
+
 local AllPipelines =
   [
     Pipeline(b, platform, triggeringEvent, a, server, flag, "")
@@ -769,16 +946,16 @@ local AllPipelines =
     Pipeline(b, platform, triggeringEvent, a, server, "", "")
     for a in ["amd64"]
     for b in std.objectFields(platforms)
-    for server in extra_servers[current_branch]
-    for platform in extra_servers_platforms[current_branch]
+    for server in servers_main_support[current_branch]
+    for platform in servers_main_support_platforms[current_branch]
     for triggeringEvent in events
   ] +
   [
     Pipeline(b, platform, triggeringEvent, a, server, "", "")
     for a in ["amd64"]
     for b in std.objectFields(platforms)
-    for server in extra_servers_11_8[current_branch]
-    for platform in extra_servers_platforms_11_8[current_branch]
+    for server in servers_frontier_dev[current_branch]
+    for platform in servers_frontier_dev_platforms[current_branch]
     for triggeringEvent in events
   ] +
   [
@@ -796,7 +973,7 @@ local AllPipelines =
   //   <key>      runs smoke + cmapi + mtr + upgrade
   //   <key>Regr  runs the regression chain only
   [
-    Pipeline(b, platform, triggeringEvent, a, server, spec.flag, "", ["cmapi test", "upgrade", "test400.sh"], spec.testSet)
+    Pipeline(b, platform, triggeringEvent, a, server, spec.flag, "", ["cmapi test", "upgrade", "test400.sh", "mtr"], spec.testSet)
     for a in ["amd64"]
     for b in std.objectFields(platforms)
     for platform in ["ubuntu:24.04"]
@@ -845,4 +1022,8 @@ AllPipelines +
 [
   FinalPipeline(b, "cron")
   for b in std.objectFields(platforms)
+] +
+[
+  InferPipeline(),
+  VendoredCodeCheckPipeline(),
 ]

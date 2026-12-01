@@ -29,7 +29,6 @@
 #include "slavecomm.h"
 #include "liboamcpp.h"
 #include "brmtypes.h"
-#include "rwlockmonitor.h"
 
 #include "IDBPolicy.h"
 
@@ -51,11 +50,22 @@ class Opt
   const char* m_progname;
   const char* m_nodename;
   bool m_fg;
+  bool m_verbose;
 
  public:
+  // workernode <nodename> [fg] [-v|--verbose]
   Opt(int argc, char** argv)
-   : m_progname(argv[0]), m_nodename(argc > 1 ? argv[1] : nullptr), m_fg(argc > 2 && string(argv[2]) == "fg")
+   : m_progname(argv[0]), m_nodename(argc > 1 ? argv[1] : nullptr), m_fg(false), m_verbose(false)
   {
+    for (int i = 2; i < argc; i++)
+    {
+      const string arg(argv[i]);
+
+      if (arg == "fg")
+        m_fg = true;
+      else if (arg == "-v" || arg == "--verbose")
+        m_verbose = true;
+    }
   }
 };
 
@@ -122,6 +132,8 @@ void ServiceWorkerNode::setupChildSignalHandlers()
 
 int ServiceWorkerNode::Child()
 {
+  ExtentMap::setLogFreeList(m_verbose);
+
   setupChildSignalHandlers();
 
   ShmKeys keys;
@@ -141,17 +153,10 @@ int ServiceWorkerNode::Child()
     return 1;
   }
 
-  /* Start 4 threads to monitor write lock state */
-  monitorThreads.create_thread(
-      RWLockMonitor(&die, comm->getSlaveNode().getEMFLLockStatus(), keys.KEYRANGE_EMFREELIST_BASE));
-  monitorThreads.create_thread(
-      RWLockMonitor(&die, comm->getSlaveNode().getEMLockStatus(), keys.KEYRANGE_EXTENTMAP_BASE));
-  monitorThreads.create_thread(
-      RWLockMonitor(&die, comm->getSlaveNode().getVBBMLockStatus(), keys.KEYRANGE_VBBM_BASE));
-  monitorThreads.create_thread(
-      RWLockMonitor(&die, comm->getSlaveNode().getVSSLockStatus(), keys.KEYRANGE_VSS_BASE));
-  monitorThreads.create_thread(
-      RWLockMonitor(&die, comm->getSlaveNode().getEMIndexLockStatus(), keys.KEYRANGE_EXTENTMAP_INDEX_BASE));
+  /* The five RWLockMonitor threads that used to start here are gone with the
+     locks they watched. What they did was drop the read locks of readers that
+     had died; readers take no lock now, and a writer that dies is recovered by
+     the segment's update mutex being robust. */
 
   try
   {
