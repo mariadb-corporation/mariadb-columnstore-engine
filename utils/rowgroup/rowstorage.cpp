@@ -284,8 +284,11 @@ class MemManager
 
   bool acquire(ssize_t amount)
   {
-    if (UNLIKELY(-amount > fMemUsed))
-      amount = -fMemUsed;
+    if (UNLIKELY(amount < 0))
+    {
+      release(-amount);
+      return true;
+    }
     return acquireImpl(amount);
   }
   void release(ssize_t amount = 0)
@@ -2223,21 +2226,26 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
       auto& prevRow = fExtKeys ? tmpKeyRow : tmpRow;
 
       // iterate over rows in prev generation
+      uint64_t lastRgid = 0;
       for (uint64_t rowidx = 0; prevKeyRowStorage->getRowForFinalization(rowidx, prevRow); ++rowidx)
       {
         // Free memory before any Row below is pointed at a current-generation RGData
         keepFinalizeMemoryBounded(target);
         auto [rgid, rid] = rowIdxToGidRid(rowidx, prevKeyRowStorage->getRowsPerRG());
-        if (rgid != 0 && rid == 0)
+        if (rgid > lastRgid)
         {
-          // start next RGData. At this point we don't need the previous one and can free the data
+          // start next RGData. At this point we don't need the previous ones and can free the data
           // as it has no changes to dump
-          prevKeyRowStorage->dropRGData(rgid - 1);
-          // if the Key and Row are separated, then delete the rows as well
-          // otherwise, both point to the same storage so 1 delete suffices
-          if (fExtKeys) {
-            prevRowStorage->dropRGData(rgid - 1);
+          for (uint64_t i = lastRgid; i < rgid; ++i)
+          {
+            prevKeyRowStorage->dropRGData(i);
+            // if the Key and Row are separated, then delete the rows as well
+            // otherwise, both point to the same storage so 1 delete suffices
+            if (fExtKeys) {
+              prevRowStorage->dropRGData(i);
+            }
           }
+          lastRgid = rgid;
         }
 
         if (prevKeyRowStorage->isFinalized(rowidx))
