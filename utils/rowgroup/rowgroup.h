@@ -2367,6 +2367,8 @@ inline uint64_t StringStore::getSize() const
     ret += mc->capacity;
   }
 
+  ret += fCBTree.capacity() * sizeof(CBNode);
+
   return ret;
 }
 
