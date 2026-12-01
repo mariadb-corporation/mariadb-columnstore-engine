@@ -33,6 +33,7 @@
 #include <unordered.h>
 #include <utility>
 #include <cassert>
+#include <memory>
 
 #include <boost/shared_ptr.hpp>
 #include <boost/tokenizer.hpp>
@@ -664,7 +665,7 @@ bool anyNullInTheColumn(THD* thd, string& schema, string& table, string& columnN
   rowgroup::RGData rgData;
   ByteStream::quadbyte qb = 4;
   msg << qb;
-  rowgroup::RowGroup* rowGroup = 0;
+  std::unique_ptr<rowgroup::RowGroup> rowGroup;
   bool anyRow = false;
 
   exemgrClient->write(msg);
@@ -717,7 +718,7 @@ bool anyNullInTheColumn(THD* thd, string& schema, string& table, string& columnN
       if (!rowGroup)
       {
         // This is mete data
-        rowGroup = new rowgroup::RowGroup();
+        rowGroup = std::make_unique<rowgroup::RowGroup>();
         rowGroup->deserialize(msg);
         qb = 100;
         msg.restart();
@@ -2239,12 +2240,6 @@ int ProcessDDLStatement(string& ddlStatement, string& schema, const string& /*ta
                               "The syntax replace table is not supported by Columnstore. Please check the "
                               "Columnstore syntax guide for supported syntax or data types.");
     }
-    else if (ddlStatement.find("DROP COLUMN IF EXISTS") != string::npos)
-    {
-      thd->raise_error_printf(ER_CHECK_NOT_IMPLEMENTED,
-                              "The syntax drop column if exists is not supported by Columnstore. Please "
-                              "check the Columnstore syntax guide for supported syntax or data types.");
-    }
     else
     {
       //@Bug 1888,1885. update error message
@@ -2644,7 +2639,11 @@ int ha_mcs_impl_create_(const char* /*name*/, TABLE* table_arg, HA_CREATE_INFO* 
 
   if (rc != 0)
   {
-    push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 9999, emsg.c_str());
+    // Some ProcessDDLStatement() failure paths report the error only via
+    // thd->raise_error_printf() and leave emsg empty; push_warning() asserts
+    // on strlen(msg) in debug builds (sql/sql_error.cc:764).
+    if (!emsg.empty())
+      push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 9999, emsg.c_str());
     // Bug 1705 reset the flag if error occurs
     ci.alterTableState = cal_connection_info::NOT_ALTER;
     ci.isAlter = false;
@@ -2721,7 +2720,8 @@ int ha_mcs_impl_delete_table_(const char* /*db*/, const char* name, cal_connecti
 
   if (rc != 0 && rc != ER_NO_SUCH_TABLE_IN_ENGINE)
   {
-    push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 9999, emsg.c_str());
+    if (!emsg.empty())
+      push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 9999, emsg.c_str());
   }
 
   return rc;
@@ -2782,7 +2782,7 @@ int ha_mcs_impl_rename_table_(const char* from, const char* to, cal_connection_i
 
   int rc = ProcessDDLStatement(stmt, db, "", tid2sid(thd->thread_id), emsg);
 
-  if (rc != 0)
+  if (rc != 0 && !emsg.empty())
     push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 9999, emsg.c_str());
 
   return rc;
@@ -2822,7 +2822,7 @@ extern "C"
 
     int rc = ProcessDDLStatement(stmt, db, "", tid2sid(thd->thread_id), emsg, compressiontype);
 
-    if (rc != 0)
+    if (rc != 0 && !emsg.empty())
       push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 9999, emsg.c_str());
 
     return rc;

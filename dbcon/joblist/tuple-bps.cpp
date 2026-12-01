@@ -275,7 +275,7 @@ uint64_t TupleBPS::JoinLocalData::generateJoinResultSet(const uint32_t depth,
         uint64_t baseRid = local_outputRG.getBaseRid();
         outputData.push_back(joinedData);
         // Don't let the join results buffer get out of control.
-        auto outputDataSize = local_outputRG.getMaxDataSizeWithStrings();
+        auto outputDataSize = local_outputRG.getSizeWithStrings();
         if (tbps->resourceManager()->getMemory(outputDataSize, false))
         {
           memSizeForOutputRG += outputDataSize;
@@ -480,11 +480,12 @@ TupleBPS::TupleBPS(const pColStep& rhs, const JobInfo& jobInfo)
   fTraceFlags = rhs.fTraceFlags;
   fBPP->setTraceFlags(fTraceFlags);
   fBPP->setOutputType(ROW_GROUP);
-  finishedSending = sendWaiting = false;
+  finishedSending.store(false, std::memory_order_relaxed);
+  sendWaiting = false;
   fNumBlksSkipped = 0;
   fPhysicalIO = 0;
   fCacheIO = 0;
-  BPPIsAllocated = false;
+  BPPIsAllocated.store(false, std::memory_order_relaxed);
   uniqueID = UniqueNumberGenerator::instance()->getUnique32();
   fBPP->setUniqueID(uniqueID);
   fBPP->setUuid(fStepUuid);
@@ -611,7 +612,8 @@ TupleBPS::TupleBPS(const pColScanStep& rhs, const JobInfo& jobInfo) : BatchPrimi
   fColWidth = fColType.colWidth;
   lbidList = rhs.lbidList;
 
-  finishedSending = sendWaiting = false;
+  finishedSending.store(false, std::memory_order_relaxed);
+  sendWaiting = false;
   firstRead = true;
   fSwallowRows = false;
   recvExited = 0;
@@ -685,12 +687,13 @@ TupleBPS::TupleBPS(const PassThruStep& rhs, const JobInfo& jobInfo) : BatchPrimi
   fTraceFlags = rhs.fTraceFlags;
   fBPP->setTraceFlags(fTraceFlags);
   fBPP->setOutputType(ROW_GROUP);
-  finishedSending = sendWaiting = false;
+  finishedSending.store(false, std::memory_order_relaxed);
+  sendWaiting = false;
   fSwallowRows = false;
   fNumBlksSkipped = 0;
   fPhysicalIO = 0;
   fCacheIO = 0;
-  BPPIsAllocated = false;
+  BPPIsAllocated.store(false, std::memory_order_relaxed);
   uniqueID = UniqueNumberGenerator::instance()->getUnique32();
   fBPP->setUniqueID(uniqueID);
   fBPP->setUuid(fStepUuid);
@@ -742,7 +745,8 @@ TupleBPS::TupleBPS(const pDictionaryStep& rhs, const JobInfo& jobInfo)
   alias(rhs.alias());
   view(rhs.view());
   name(rhs.name());
-  finishedSending = sendWaiting = false;
+  finishedSending.store(false, std::memory_order_relaxed);
+  sendWaiting = false;
   recvExited = 0;
   fBPP.reset(new BatchPrimitiveProcessorJL(fRm));
   initializeConfigParms();
@@ -787,7 +791,8 @@ TupleBPS::~TupleBPS()
   {
     fDec->removeDECEventListener(this);
 
-    if (BPPIsAllocated)
+    bool wasBPPAllocated = BPPIsAllocated.exchange(false, std::memory_order_acq_rel);
+    if (wasBPPAllocated)
     {
       SBS sbs{new ByteStream()};
       fBPP->destroyBPP(*sbs);
@@ -1477,7 +1482,7 @@ void TupleBPS::run()
     fBPP->priority(priority());
     fBPP->createBPP(*sbs);
     fDec->write(uniqueID, sbs);
-    BPPIsAllocated = true;
+    BPPIsAllocated.store(true, std::memory_order_release);
 
     if (doJoin && tjoiners[0]->inPM())
       serializeJoiner();
@@ -1520,7 +1525,8 @@ void TupleBPS::join()
 
     jobstepThreadPool.join(fProducerThreads);
 
-    if (BPPIsAllocated)
+    bool wasBPPAllocated = BPPIsAllocated.exchange(false, std::memory_order_acq_rel);
+    if (wasBPPAllocated)
     {
       SBS sbs{new ByteStream()};
       fDec->removeDECEventListener(this);
@@ -1536,7 +1542,6 @@ void TupleBPS::join()
                         "TupleBPS::join()");
       }
 
-      BPPIsAllocated = false;
       fDec->removeQueue(uniqueID);
       tjoiners.clear();
     }
@@ -1545,7 +1550,7 @@ void TupleBPS::join()
 
 void TupleBPS::sendError(uint16_t status)
 {
-  SBS msgBpp;
+  SBS msgBpp = boost::make_shared<ByteStream>();
   fBPP->setCount(1);
   fBPP->setStatus(status);
   fBPP->runErrorBPP(*msgBpp);
@@ -1561,9 +1566,12 @@ void TupleBPS::sendError(uint16_t status)
   }
 
   fBPP->reset();
-  finishedSending = true;
-  condvar.notify_all();
-  condvarWakeupProducer.notify_all();
+  {
+    boost::unique_lock<boost::mutex> lock(tplMutex);
+    finishedSending.store(true, std::memory_order_release);
+    condvar.notify_all();
+    condvarWakeupProducer.notify_all();
+  }
 }
 
 uint32_t TupleBPS::nextBand(ByteStream& bs)
@@ -1580,7 +1588,15 @@ uint32_t TupleBPS::nextBand(ByteStream& bs)
     more = deliveryDL->next(deliveryIt, &rgData);
 
     if (!more)
+    {
+      // OPTIONAL_EMPTY_ACCESS refers to RGData's std::optional<CountingAllocator> `alloc`
+      // member, empty when no counting allocator is used (the default). getErrorRowGroupData()
+      // returns a fully-built RGData, and every dereference of `alloc` in RGData/StringStore is
+      // guarded by `if (alloc)`, so an empty `alloc` is never actually dereferenced. Infer
+      // over-approximates and reports a path that cannot occur.
+      // @infer-ignore OPTIONAL_EMPTY_ACCESS
       rgData = fBPP->getErrorRowGroupData(status());
+    }
 
     realOutputRG.setData(&rgData);
     rowCount = realOutputRG.getRowCount();
@@ -1679,7 +1695,7 @@ void TupleBPS::sendJobs(const vector<Job>& jobs)
       condvar.notify_all();
 
     // Send not more than fMaxOutstandingRequests jobs out. min(blocksPerJob) = 16
-    while ((msgsSent - msgsRecvd > fMaxOutstandingRequests * (blocksPerJob >> 1)) && !fDie)
+    while ((msgsSent - msgsRecvd > fMaxOutstandingRequests * (blocksPerJob >> 1)) && !fDie.load())
     {
       sendWaiting = true;
       condvarWakeupProducer.wait(tplLock);
@@ -2138,10 +2154,12 @@ void TupleBPS::sendPrimitiveMessages()
   }
 
 abort:
-  boost::unique_lock<boost::mutex> tplLock(tplMutex);
-  finishedSending = true;
-  condvar.notify_all();
-  tplLock.unlock();
+  {
+    boost::unique_lock<boost::mutex> lock(tplMutex);
+    finishedSending.store(true, std::memory_order_release);
+    condvar.notify_all();
+    condvarWakeupProducer.notify_all();
+  }
 }
 
 void TupleBPS::processByteStreamVector(vector<boost::shared_ptr<messageqcpp::ByteStream>>& bsv,
@@ -2195,7 +2213,7 @@ void TupleBPS::processByteStreamVector(vector<boost::shared_ptr<messageqcpp::Byt
       }
 
       // Sets `fDie` to true, so other threads can check `cancelled()`.
-      abort_nolock();
+      abort();
       return;
     }
 
@@ -2411,14 +2429,14 @@ void TupleBPS::receiveMultiPrimitiveMessages()
     while (1)
     {
       // sync with the send side
-      while (!finishedSending && msgsSent == msgsRecvd)
+      while (!finishedSending.load(std::memory_order_acquire) && msgsSent == msgsRecvd)
       {
         recvWaiting++;
         condvar.wait(tplLock);
         recvWaiting--;
       }
 
-      if (msgsSent == msgsRecvd && finishedSending)
+      if (msgsSent == msgsRecvd && finishedSending.load(std::memory_order_acquire))
       {
         break;
       }
@@ -2579,7 +2597,12 @@ void TupleBPS::receiveMultiPrimitiveMessages()
   {
     handleException(std::current_exception(), logging::ERR_TUPLE_BPS, logging::ERR_ALWAYS_CRITICAL,
                     "st: " + std::to_string(fStepId) + " TupleBPS::receiveMultiPrimitiveMessages()");
-    abort_nolock();
+    // Unlock if we hold the lock (exception could occur when lock is not held)
+    if (tplLock.owns_lock())
+      tplLock.unlock();
+    abort();  // Sets fDie, notifies all waiting threads
+    dlp->endOfInput();
+    return;   // Exit - cannot trust data state after exception
   }
 
   // We have one thread here and do not need to notify any waiting producer threads, because we are done with
@@ -2680,14 +2703,14 @@ void TupleBPS::receiveMultiPrimitiveMessages()
 
     SBS sbs{new ByteStream()};
 
+    bool wasBPPAllocated = BPPIsAllocated.exchange(false, std::memory_order_acq_rel);
     try
     {
-      if (BPPIsAllocated)
+      if (wasBPPAllocated)
       {
         fDec->removeDECEventListener(this);
         fBPP->destroyBPP(*sbs);
         fDec->write(uniqueID, sbs);
-        BPPIsAllocated = false;
       }
     }
     // catch and do nothing. Let it continue with the clean up and profiling
@@ -2748,6 +2771,13 @@ void TupleBPS::receiveMultiPrimitiveMessages()
       }
     }
 
+    /* Publish the versioned data area before notifying consumers as early
+     * as possible to prevent data race. So it should be done before endOfInput() */
+    if (ffirstStepType == SCAN && bop == BOP_AND && !cancelled())
+    {
+      lbidList->UpdateAllPartitionInfo(fColType);
+    }
+
     // Notify consumers as early as possible.
     dlp->endOfInput();
 
@@ -2803,10 +2833,6 @@ void TupleBPS::receiveMultiPrimitiveMessages()
       postStepSummaryTele(sts);
     }
 
-    if (ffirstStepType == SCAN && bop == BOP_AND && !cancelled())
-    {
-      lbidList->UpdateAllPartitionInfo(fColType);
-    }
   }
   else
   {
@@ -2843,7 +2869,7 @@ const string TupleBPS::toString() const
   if (bop == BOP_OR)
     oss << " BOP_OR ";
 
-  if (fDie)
+  if (fDie.load())
     oss << " aborting " << msgsSent << "/" << msgsRecvd << " " << uniqueID << " ";
 
   if (fOutputJobStepAssociation.outSize() > 0)
@@ -3357,12 +3383,14 @@ void TupleBPS::dec(DistributedEngineComm* dec)
 
 void TupleBPS::abort_nolock()
 {
-  if (fDie)
+  if (fDie.load())
     return;
 
   JobStep::abort();
 
-  if (fDec && BPPIsAllocated)
+  // Use atomic exchange to ensure only one thread performs cleanup
+  bool wasBPPAllocated = BPPIsAllocated.exchange(false, std::memory_order_acq_rel);
+  if (fDec && wasBPPAllocated)
   {
     SBS sbs{new ByteStream()};
     fBPP->abortProcessing(sbs.get());
@@ -3378,18 +3406,18 @@ void TupleBPS::abort_nolock()
       // front-end already.  Nothing to do here.
     }
 
-    BPPIsAllocated = false;
     fDec->shutdownQueue(uniqueID);
   }
-
-  condvarWakeupProducer.notify_all();
-  condvar.notify_all();
 }
 
 void TupleBPS::abort()
 {
-  boost::mutex::scoped_lock scoped(boost::mutex);
   abort_nolock();
+
+  // Notify waiting threads with proper mutex synchronization
+  boost::unique_lock<boost::mutex> lock(tplMutex);
+  condvarWakeupProducer.notify_all();
+  condvar.notify_all();
 }
 
 template bool TupleBPS::processOneFilterType<int64_t>(int8_t colWidth, int64_t value, uint32_t type) const;

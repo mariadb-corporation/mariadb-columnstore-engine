@@ -10,6 +10,8 @@ from typing import List, Optional
 import requests
 import typer
 from typing_extensions import Annotated
+from rich.console import Console
+from rich.table import Table
 
 from cmapi_server.constants import (
     CMAPI_CONF_PATH, DEFAULT_MCS_CONF_PATH, REQUEST_TIMEOUT
@@ -17,7 +19,11 @@ from cmapi_server.constants import (
 from cmapi_server.controllers.api_clients import ClusterControllerClient
 from cmapi_server.exceptions import CMAPIBasicError
 from cmapi_server.helpers import (
-    get_config_parser, get_current_key, get_version, build_url
+    build_url,
+    get_config_parser,
+    get_current_key, 
+    get_version,
+    save_cmapi_conf_file,
 )
 from cmapi_server.managers.transaction import TransactionManager
 from mcs_cluster_tool.decorators import handle_output
@@ -37,10 +43,106 @@ client = ClusterControllerClient()
 
 @app.command(rich_help_panel='cluster and single node commands')
 @handle_output
-def status():
+def status(
+    human_readable: Annotated[
+        bool,
+        typer.Option(
+            '-h', '--human-readable',
+            help='Output cluster status in human-readable text instead of JSON.'
+        )
+    ] = False,
+):
     """Get status information."""
     client.request_timeout = REQUEST_TIMEOUT
-    return client.get_status()
+    result = client.get_status()
+
+    if not human_readable:
+        return result
+
+    def _fmt_uptime(seconds: Optional[int]) -> str:
+        if seconds is None:
+            return 'N/A'
+        try:
+            total = int(seconds)
+        except (TypeError, ValueError):
+            return str(seconds)
+
+        td = timedelta(seconds=total)
+        days = td.days
+        # remainder seconds within the day
+        rem = td.seconds
+        hours, rem = divmod(rem, 3600)
+        minutes, secs = divmod(rem, 60)
+
+        parts = []
+        if days:
+            parts.append(f'{days}d')
+        if hours:
+            parts.append(f'{hours}h')
+        if minutes:
+            parts.append(f'{minutes}m')
+        parts.append(f'{secs}s')
+        return ' '.join(parts)
+
+    timestamp = result.get('timestamp')
+    # total nodes are all keys except control ones
+    control_keys = {'timestamp', 'num_nodes'}
+    node_names = sorted([k for k in result.keys() if k not in control_keys])
+    total_nodes = len(node_names)
+    reachable = result.get('num_nodes', total_nodes)
+
+    console = Console(record=True)
+    if timestamp:
+        console.print(f'Cluster status at {timestamp}')
+    console.print(f'Nodes: {reachable}/{total_nodes} reachable')
+
+    table = Table(
+        'Node', 'State', 'MariaDB status', 'DBRM mode', 'Cluster Mode', 'Module ID', 'Uptime',
+        'DBRoots', 'Services(PID)', title=None, show_lines=True
+    )
+
+    for node in node_names:
+        info = result.get(node, {})
+        state = info.get('state', 'unknown')
+        dbrm = info.get('dbrm_mode', 'unknown')
+        cluster_mode_val = info.get('cluster_mode', 'unknown')
+        module_id = info.get('module_id', 'N/A')
+        uptime = _fmt_uptime(info.get('uptime'))
+        dbroots = info.get('dbroots') or []
+        services = info.get('services') or []
+        mariadbd_running = info.get('mariadbd_running', 'Unknown')
+        error = info.get('error')
+
+        dbroots_str = ','.join(map(str, dbroots)) if dbroots else '-'
+        if services:
+            svc_str = ', '.join(
+                f"{svc.get('name','?')}({svc.get('pid','?')})" for svc in services
+            )
+        else:
+            svc_str = '-'
+
+        # Append error note to state if present (keeps table compact)
+        state_display = f'{state}' if not error else f'{state} (note: {error})'
+
+        if mariadbd_running != 'Unknown':
+            mariadb_status = 'Online' if mariadbd_running else 'Offline'
+        else:
+            mariadb_status = 'Unknown'
+
+        table.add_row(
+            node,
+            state_display,
+            mariadb_status,
+            str(dbrm),
+            str(cluster_mode_val),
+            str(module_id),
+            str(uptime),
+            dbroots_str,
+            svc_str,
+        )
+
+    console.print(table)
+    return console.export_text().rstrip()
 
 
 @app.command(rich_help_panel='cluster and single node commands')
@@ -159,6 +261,7 @@ def stop(
         #       could affect put_config (helpers.py broadcast_config) operation
         timeout = 0
 
+    #TODO: bypass timeout here
     resp = client.shutdown_cluster({'in_transaction': True})
     return {'timestamp': start_time}
 
@@ -233,11 +336,14 @@ def remove(nodes: Optional[List[str]] = typer.Option(
 ):
     """Remove nodes from the Columnstore cluster."""
     result = []
-    with TransactionManager(
-        timeout=timedelta(days=1).total_seconds(), handle_signals=True,
-        remove_nodes=nodes
-    ):
-        for node in nodes:
+    # Remove nodes one at a time, each in its own transaction.
+    # This ensures that broadcast_new_config only sends to nodes
+    # that are part of the current transaction.
+    for node in nodes:
+        with TransactionManager(
+            timeout=timedelta(days=1).total_seconds(), handle_signals=True,
+            remove_nodes=[node]
+        ):
             result.append(client.remove_node(node))
     return result
 
@@ -272,8 +378,19 @@ def api_key(key: str = typer.Option(..., help='API key to set.')):
 
     WARNING: this command will affect API key value on all cluster nodes.
     """
+    cfg_parser = get_config_parser(CMAPI_CONF_PATH)
+    api_key = get_current_key(cfg_parser)
     if not key:
         raise typer.BadParameter('Empty API key not allowed.')
+    # case when we have fresh install and no api-key in config file
+    # so we can write new key only from mcs cli command on the same node
+    # just direct file write
+    if not api_key:
+        if not cfg_parser.has_section('Authentication'):
+            cfg_parser.add_section('Authentication')
+        cfg_parser['Authentication']['x-api-key'] = f"'{key}'"
+        save_cmapi_conf_file(cfg_parser, CMAPI_CONF_PATH)
+        return '{"status": "OK"}'
     client.request_timeout = REQUEST_TIMEOUT
     return client.set_api_key(key)
 

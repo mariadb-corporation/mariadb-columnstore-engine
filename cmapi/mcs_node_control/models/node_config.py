@@ -170,6 +170,41 @@ class NodeConfig:
         ])
         return xmlstr
 
+    def _require_text(
+        self, root: etree.Element, xpath: str, *, func_name: str,
+        element_desc: Optional[str] = None,
+        missing_log_msg: Optional[str] = None,
+    ) -> Optional[str]:
+        """Fetch required text content from an XML config node.
+
+        The helper centralizes the common pattern of:
+
+        * locating an element via ``xpath``,
+        * ensuring it exists and has non-``None`` ``.text``,
+        * logging a consistent error when it doesn't.
+
+        :param root: Root XML element to search in.
+        :param xpath: XPath expression passed to ``root.find()``.
+        :param func_name: Caller function name to include in log messages.
+        :param element_desc: Optional human-friendly element description for log
+            messages. If omitted, it is derived from ``xpath``.
+        :param missing_log_msg: Optional full error message to emit when the
+            element or its text is missing. If not provided, a default message
+            is derived from ``func_name`` and ``element_desc``.
+
+        :returns: The element's text if found and non-``None``; otherwise
+            ``None``.
+        """
+        node = root.find(xpath) if root is not None else None
+        if node is None or node.text is None:
+            if missing_log_msg is not None:
+                module_logger.error(missing_log_msg)
+            else:
+                desc = element_desc or xpath.lstrip('./')
+                module_logger.error(f'{func_name} {desc} element not found in config')
+            return None
+        return node.text
+
     def get_dbrm_conn_info(self, root=None):
         """Retrievs current DBRM master IP and port
 
@@ -369,20 +404,59 @@ class NodeConfig:
         func_name = 's3_enabled'
         sm_config = configparser.ConfigParser()
         if len(sm_config.read(config_filename)) > 0:
-            storage = sm_config.get('ObjectStorage', 'service')
+            try:
+                storage = sm_config.get('ObjectStorage', 'service')
+            except (configparser.NoSectionError, configparser.NoOptionError):
+                storage = 'LocalStorage'
             if storage is None:
                 storage = 'LocalStorage'
 
             if storage.lower() == 's3':
                 config_root = self.get_current_config_root()
-                if not config_root.find('./Installation/DBRootStorageType').text.lower() == "storagemanager":
-                    module_logger.error(f"{func_name} DBRootStorageType.lower() != storagemanager")
-                if not config_root.find('./StorageManager/Enabled').text.lower() == "y":
-                    module_logger.error(f"{func_name} StorageManager/Enabled.lower() != y")
-                if not config_root.find('./SystemConfig/DataFilePlugin').text == "libcloudio.so":
-                    module_logger.error(f"{func_name} SystemConfig/DataFilePlugin != libcloudio.so")
+                s3_is_correctly_configured = True
 
-                return True
+                db_root_storage_type = self._require_text(
+                    config_root, './Installation/DBRootStorageType', func_name=func_name,
+                    element_desc='Installation/DBRootStorageType',
+                    missing_log_msg=(
+                        f'{func_name} Installation/DBRootStorageType element not found in config'
+                    ),
+                )
+                if db_root_storage_type is None:
+                    s3_is_correctly_configured = False
+                elif db_root_storage_type.lower() != 'storagemanager':
+                    module_logger.error(f'{func_name} DBRootStorageType.lower() != storagemanager')
+                    s3_is_correctly_configured = False
+
+                sm_enabled = self._require_text(
+                    config_root, './StorageManager/Enabled', func_name=func_name,
+                    element_desc='StorageManager/Enabled',
+                    missing_log_msg=(
+                        f'{func_name} StorageManager/Enabled element not found in config'
+                    ),
+                )
+                if sm_enabled is None:
+                    s3_is_correctly_configured = False
+                elif sm_enabled.lower() != 'y':
+                    module_logger.error(f'{func_name} StorageManager/Enabled.lower() != y')
+                    s3_is_correctly_configured = False
+
+                data_file_plugin = self._require_text(
+                    config_root, './SystemConfig/DataFilePlugin', func_name=func_name,
+                    element_desc='SystemConfig/DataFilePlugin',
+                    missing_log_msg=(
+                        f'{func_name} SystemConfig/DataFilePlugin element not found in config'
+                    ),
+                )
+                if data_file_plugin is None:
+                    s3_is_correctly_configured = False
+                elif data_file_plugin != 'libcloudio.so':
+                    module_logger.error(
+                        f'{func_name} SystemConfig/DataFilePlugin != libcloudio.so'
+                    )
+                    s3_is_correctly_configured = False
+
+                return s3_is_correctly_configured
         else:
             module_logger.error(f"{func_name} SM config {config_filename} not found.")
 
@@ -586,33 +660,28 @@ has dbroot {subel.text}')
 
         return dbroots
 
-    def get_read_replicas(self, root=None) -> list[str]:
-        """Collects IP addresses of read replicas.
+    def get_read_replicas_pm_nums(self, root=None) -> list[int]:
+        """Collects PM numbers of read replicas.
 
         A read replica is any PM that does not have a corresponding WriteEngineServer.
         """
         root = root or self.get_current_config_root()
 
-        # Collect all PM IP addresses
-        smc_node = root.find("./SystemModuleConfig")
-        mod_count = int(smc_node.find("./ModuleCount3").text)
-        pm_addrs = set()
-        for i in range(1, mod_count + 1):
-            ip_node = smc_node.find(f"./ModuleIPAddr{i}-1-3")
-            if ip_node is not None and ip_node.text:
-                pm_addrs.add(ip_node.text)
+        smc_node = root.find('./SystemModuleConfig')
+        mod_count = int(smc_node.find('./ModuleCount3').text)
 
-        # Collect all WriteEngineServer IP addresses
-        wes_addrs = set()
+        read_replica_pm_nums: list[int] = []
         for i in range(1, mod_count + 1):
-            wes = root.find(f"./pm{i}_WriteEngineServer")
-            if wes is not None:
-                ip = wes.findtext("./IPAddr")
-                if ip:
-                    wes_addrs.add(ip)
+            mod_ip_node = smc_node.find(f'./ModuleIPAddr{i}-1-3')
+            if mod_ip_node is None or mod_ip_node.text is None:
+                module_logger.warning('Module %d IP addr is not filled', i)
+                continue
 
-        # Find PMs without a WriteEngineServer
-        return list(sorted(pm_addrs - wes_addrs))
+            wes = root.find(f'./pm{i}_WriteEngineServer')
+            if wes is None or wes.findtext('./IPAddr') is None:
+                read_replica_pm_nums.append(i)
+
+        return read_replica_pm_nums
 
     def am_i_read_replica(self, root=None) -> bool:
         """Checks if this node is configured as a read replica.
@@ -622,8 +691,5 @@ has dbroot {subel.text}')
         root = root or self.get_current_config_root()
 
         pm_num = self.get_current_pm_num(root)
-        pm_ip = self.get_module_net_address(root, module_id=pm_num)
-
-        # Check if our PM's IP is in the list of read replicas
-        read_replicas = set(self.get_read_replicas(root))
-        return pm_ip in read_replicas
+        read_replicas_pms = self.get_read_replicas_pm_nums(root)
+        return pm_num in read_replicas_pms

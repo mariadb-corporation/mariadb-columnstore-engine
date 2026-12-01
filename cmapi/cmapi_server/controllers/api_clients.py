@@ -1,12 +1,15 @@
 import logging
 from typing import Any, Dict, List, Optional, Union
 
-import pyotp
 import requests
 
 
 from cmapi_server.constants import (
-    CMAPI_CONF_PATH, CURRENT_NODE_CMAPI_URL, SECRET_KEY, _version
+    CMAPI_CONF_PATH,
+    CURRENT_NODE_CMAPI_URL,
+    SECRET_KEY,
+    UPGRADE_AGENT_PORT,
+    _version
 )
 from cmapi_server.exceptions import CMAPIBasicError
 from cmapi_server.helpers import get_config_parser, get_current_key
@@ -25,8 +28,7 @@ class BaseClient:
              manager).
     """
     def __init__(
-            self, base_url: str = CURRENT_NODE_CMAPI_URL,
-            request_timeout: Optional[float] = None
+        self, base_url: str = CURRENT_NODE_CMAPI_URL, request_timeout: Optional[float] = None
     ):
         """Initialize the BaseClient with the base URL.
 
@@ -36,10 +38,20 @@ class BaseClient:
         self.base_url = base_url
         self.request_timeout = request_timeout
         self.cmd_class = None
+        self.url_template = f'{self.base_url}/cmapi/{_version}/{{cmd_class}}/{{endpoint}}'
+
+    def _build_url(self, endpoint: str) -> str:
+        """Build the URL for the given endpoint.
+
+        Subclasses can override this method to customize URL construction.
+
+        :param endpoint: The API endpoint to call.
+        :return: The full URL for the request.
+        """
+        return self.url_template.format(cmd_class=self.cmd_class, endpoint=endpoint)
 
     def _request(
-        self, method: str, endpoint: str,
-        data: Optional[Dict[str, Any]] = None,
+        self, method: str, endpoint: str, data: Optional[Dict[str, Any]] = None,
         throw_real_exp: bool = False
     ) -> Union[Dict[str, Any], List[Any]]:
         """Make a request to the API.
@@ -49,8 +61,7 @@ class BaseClient:
         :param data: The data to send with the request.
         :return: The response from the API.
         """
-
-        url = f'{self.base_url}/cmapi/{_version}/{self.cmd_class}/{endpoint}'
+        url = self._build_url(endpoint)
         cmapi_cfg_parser = get_config_parser(CMAPI_CONF_PATH)
         key = get_current_key(cmapi_cfg_parser)
         headers = {'x-api-key': key}
@@ -124,8 +135,7 @@ class ClusterControllerClient(BaseClient):
     adding and removing nodes, and getting the cluster status.
     """
     def __init__(
-            self, base_url: str = CURRENT_NODE_CMAPI_URL,
-            request_timeout: Optional[float] = None
+        self, base_url: str = CURRENT_NODE_CMAPI_URL, request_timeout: Optional[float] = None
     ):
         """Initialize the BaseClient with the base URL.
 
@@ -139,7 +149,7 @@ class ClusterControllerClient(BaseClient):
         self.cmd_class = 'cluster'
 
     def start_cluster(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Start the cluster.
 
@@ -148,7 +158,7 @@ class ClusterControllerClient(BaseClient):
         return self._request('PUT', 'start', extra)
 
     def shutdown_cluster(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Shutdown the cluster.
 
@@ -157,17 +167,17 @@ class ClusterControllerClient(BaseClient):
         return self._request('PUT', 'shutdown', extra)
 
     def set_mode(
-            self, mode: str, extra: Dict[str, Any] = dict()
+        self, mode: str, extra: Optional[Dict[str, Any]] = None
         ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Set the cluster mode.
 
         :param mode: The mode to set.
         :return: The response from the API.
         """
-        return self._request('PUT', 'mode-set', {'mode': mode, **extra})
+        return self._request('PUT', 'mode-set', {'mode': mode, **(extra or {})})
 
     def add_node(
-            self, node_info: Dict[str, Any], extra: Dict[str, Any] = dict()
+        self, node_info: Dict[str, Any], extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Add a node to the cluster.
 
@@ -175,17 +185,17 @@ class ClusterControllerClient(BaseClient):
         :return: The response from the API.
         """
         #TODO: fix interface as in remove_node used or think about universal
-        return self._request('PUT', 'node', {**node_info, **extra})
+        return self._request('PUT', 'node', {**node_info, **(extra or {})})
 
     def remove_node(
-            self, node: str, extra: Dict[str, Any] = dict()
+        self, node: str, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Remove a node from the cluster.
 
         :param node: node IP, name or FQDN.
         :return: The response from the API.
         """
-        return self._request('DELETE', 'node', {'node': node, **extra})
+        return self._request('DELETE', 'node', {'node': node, **(extra or {})})
 
     def get_status(self) -> Union[Dict[str, Any], Dict[str, str]]:
         """Get the status of the cluster.
@@ -195,7 +205,7 @@ class ClusterControllerClient(BaseClient):
         return self._request('GET', 'status')
 
     def get_health(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """
         Get the health of the cluster.
@@ -204,24 +214,16 @@ class ClusterControllerClient(BaseClient):
         """
         return self._request('GET', 'health', extra)
 
-    def set_api_key(
-            self, api_key: str
-    ) -> Union[Dict[str, Any], Dict[str, str]]:
+    def set_api_key(self, api_key: str) -> Union[Dict[str, Any], Dict[str, str]]:
         """Set the API key for the cluster.
 
         :param api_key: The API key to set.
         :return: The response from the API.
         """
-        totp = pyotp.TOTP(SECRET_KEY)
-        payload = {
-            'api_key': api_key,
-            'verification_key': totp.now()
-        }
+        payload = {'api_key': api_key}
         return self._request('PUT', 'apikey-set', payload)
 
-    def set_log_level(
-            self, log_level: str
-    ) -> Union[Dict[str, Any], Dict[str, str]]:
+    def set_log_level(self, log_level: str) -> Union[Dict[str, Any], Dict[str, str]]:
         """Set the log level for the cluster.
 
         :param log_level: The log level to set.
@@ -229,9 +231,7 @@ class ClusterControllerClient(BaseClient):
         """
         return self._request('PUT', 'log-level', {'log_level': log_level})
 
-    def load_s3data(
-            self, s3data_info: Dict[str, Any]
-    ) -> Union[Dict[str, Any], Dict[str, str]]:
+    def load_s3data(self, s3data_info: Dict[str, Any]) -> Union[Dict[str, Any], Dict[str, str]]:
         """Load S3 data into the cluster.
 
         :param s3data_info: Information about the S3 data to load.
@@ -240,7 +240,7 @@ class ClusterControllerClient(BaseClient):
         return self._request('PUT', 'load_s3data', s3data_info)
 
     def get_versions(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Get packages versions.
         :return: The response from the API.
@@ -248,7 +248,7 @@ class ClusterControllerClient(BaseClient):
         return self._request('GET', 'versions', extra)
 
     def start_mariadb(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Start MariaDB server service on each node in cluster.
 
@@ -257,7 +257,7 @@ class ClusterControllerClient(BaseClient):
         return self._request('PUT', 'start-mariadb', extra)
 
     def stop_mariadb(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Stop MariaDB server service on each node in cluster.
 
@@ -265,9 +265,20 @@ class ClusterControllerClient(BaseClient):
         """
         return self._request('PUT', 'stop-mariadb', extra)
 
+    def start_upgrade_agent(
+        self, extra: Optional[Dict[str, Any]] = None
+    ) -> Union[Dict[str, Any], Dict[str, str]]:
+        """Start upgrade agent on each node in cluster.
+
+        The upgrade agent provides a universal command execution API for
+        post-upgrade/downgrade fixes. It runs on port 8619.
+
+        :return: The response from the API.
+        """
+        return self._request('PUT', 'start-upgrade-agent', extra)
+
     def install_repo(
-            self, token: str, mariadb_version: str,
-            extra: Dict[str, Any] = dict()
+        self, token: str, mariadb_version: str, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Install ES repository on each node in cluster.
 
@@ -277,10 +288,10 @@ class ClusterControllerClient(BaseClient):
             'token': token,
             'mariadb_version': mariadb_version
         }
-        return self._request('PUT', 'install-repo', {**data, **extra})
+        return self._request('PUT', 'install-repo', {**data, **(extra or {})})
 
     def preupgrade_backup(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Backup DBRM and configs on each node in cluster.
 
@@ -289,8 +300,8 @@ class ClusterControllerClient(BaseClient):
         return self._request('PUT', 'preupgrade-backup', extra)
 
     def upgrade_mdb_mcs(
-            self, mariadb_version: str, columnstore_version: str,
-            extra: Dict[str, Any] = dict()
+        self, mariadb_version: str, columnstore_version: str,
+        extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Upgrade MariaDB and Columnstore on each node in cluster.
 
@@ -300,22 +311,21 @@ class ClusterControllerClient(BaseClient):
             'mariadb_version': mariadb_version,
             'columnstore_version': columnstore_version
         }
-        return self._request('PUT', 'upgrade-mdb-mcs', {**data, **extra})
+        return self._request('PUT', 'upgrade-mdb-mcs', {**data, **(extra or {})})
 
     def upgrade_cmapi(
-            self, version: str,
-            extra: Dict[str, Any] = dict()
+        self, version: str, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Starts cmapi_updater.service on each node and waits for new cmapi.
 
         :return: The response from the API.
         """
         return self._request(
-            'PUT', 'upgrade-cmapi', {'version': version, **extra}
+            'PUT', 'upgrade-cmapi', {'version': version, **(extra or {})}
         )
 
     def check_shared_storage(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Check if shared storage working.
 
@@ -331,8 +341,7 @@ class NodeControllerClient(BaseClient):
     API.
     """
     def __init__(
-            self, base_url: str = CURRENT_NODE_CMAPI_URL,
-            request_timeout: Optional[float] = None
+        self, base_url: str = CURRENT_NODE_CMAPI_URL, request_timeout: Optional[float] = None
     ):
         """Initialize the NodeControllerClient with the base URL.
 
@@ -346,7 +355,7 @@ class NodeControllerClient(BaseClient):
         self.cmd_class = 'node'
 
     def get_versions(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Get packages versions installed on a node.
 
@@ -355,18 +364,21 @@ class NodeControllerClient(BaseClient):
         return self._request('GET', 'versions', extra)
 
     def get_latest_mdb_version(
-        self, extra: Dict[str, Any] = dict()
+        self, mdb_ver_prefix: str = '', extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Get latest tested MDB version from repo.
 
+        :param mdb_ver_prefix: optional major (or major.minor) version prefix
+            to filter by (e.g. ``"10"``, ``"10.6"``, ``"11"``).
         :return: The response from the API.
         """
-        return self._request('GET', 'latest-mdb-version', extra)
+        data = {**(extra or {})}
+        if mdb_ver_prefix:
+            data['mdb_ver_prefix'] = mdb_ver_prefix
+        return self._request('GET', 'latest-mdb-version', data or None)
 
     def validate_mdb_version(
-            self, token: str, mariadb_version: str,
-            extra: Dict[str, Any] = dict(),
-            **kwargs
+        self, token: str, mariadb_version: str, extra: Optional[Dict[str, Any]] = None, **kwargs
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Verify MariaDB ES version.
 
@@ -381,11 +393,10 @@ class NodeControllerClient(BaseClient):
             'token': token,
             'mariadb_version': mariadb_version
         }
-        return self._request('GET', 'validate-mdb-version', {**data, **extra}, **kwargs)
+        return self._request('GET', 'validate-mdb-version', {**data, **(extra or {})}, **kwargs)
 
     def validate_es_token(
-            self, token: str,
-            extra: Dict[str, Any] = dict()
+        self, token: str, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Verify MariaDB ES token is correct.
 
@@ -394,11 +405,11 @@ class NodeControllerClient(BaseClient):
         :return: The response from the API.
         """
         return self._request(
-            'GET', 'validate-es-token', {'token': token, **extra}
+            'GET', 'validate-es-token', {'token': token, **(extra or {})}
         )
 
     def start_mariadb(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Start MariaDB-server service on a node.
 
@@ -407,7 +418,7 @@ class NodeControllerClient(BaseClient):
         return self._request('PUT', 'start-mariadb', extra)
 
     def stop_mariadb(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Stop MariaDB-server service on a node.
 
@@ -415,8 +426,31 @@ class NodeControllerClient(BaseClient):
         """
         return self._request('PUT', 'stop-mariadb', extra)
 
+    def start_upgrade_agent(
+        self, extra: Optional[Dict[str, Any]] = None
+    ) -> Union[Dict[str, Any], Dict[str, str]]:
+        """Start upgrade agent on a node.
+
+        The upgrade agent provides a universal command execution API for
+        post-upgrade/downgrade fixes. It runs on port 8619.
+
+        :return: The response from the API.
+        """
+        return self._request('PUT', 'start-upgrade-agent', extra)
+
+    def is_process_running(
+        self, process_name: str, extra: Optional[Dict[str, Any]] = None
+    ) -> Union[Dict[str, Any], Dict[str, str]]:
+        """Check if a process is running on a node.
+
+        :return: The response from the API.
+        """
+        return self._request(
+            'GET', 'is-process-running', {'process_name': process_name, **(extra or {})}
+        )
+
     def repo_pkg_versions(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Get available packages versions from the repo on a node.
 
@@ -425,8 +459,7 @@ class NodeControllerClient(BaseClient):
         return self._request('GET', 'repo-pkg-versions', extra)
 
     def install_repo(
-            self, token: str, mariadb_version: str,
-            extra: Dict[str, Any] = dict()
+        self, token: str, mariadb_version: str, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Install the repository on a node.
 
@@ -440,11 +473,11 @@ class NodeControllerClient(BaseClient):
             'token': token,
             'mariadb_version': mariadb_version
         }
-        return self._request('PUT', 'install-repo', {**data, **extra})
+        return self._request('PUT', 'install-repo', {**data, **(extra or {})})
 
 
     def preupgrade_backup(
-            self, extra: Dict[str, Any] = dict()
+        self, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Backup DBRM and configs on a node.
 
@@ -453,8 +486,8 @@ class NodeControllerClient(BaseClient):
         return self._request('PUT', 'preupgrade-backup', extra)
 
     def upgrade_mdb_mcs(
-            self, mariadb_version: str, columnstore_version: str,
-            extra: Dict[str, Any] = dict()
+        self, mariadb_version: str, columnstore_version: str,
+        extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Upgrade MariaDB and Columnstore on a node.
 
@@ -464,18 +497,17 @@ class NodeControllerClient(BaseClient):
             'mariadb_version': mariadb_version,
             'columnstore_version': columnstore_version
         }
-        return self._request('PUT', 'upgrade-mdb-mcs', {**data, **extra})
+        return self._request('PUT', 'upgrade-mdb-mcs', {**data, **(extra or {})})
 
     def kick_cmapi_upgrade(
-            self, version: str,
-            extra: Dict[str, Any] = dict()
+        self, version: str, extra: Optional[Dict[str, Any]] = None
     ) -> Union[Dict[str, Any], Dict[str, str]]:
         """Starting cmapi_updater.service on a node.
 
         :return: The response from the API.
         """
         return self._request(
-            'PUT', 'kick-cmapi-upgrade', {'version': version, **extra}
+            'PUT', 'kick-cmapi-upgrade', {'version': version, **(extra or {})}
         )
 
     def check_shared_file(
@@ -495,7 +527,43 @@ class NodeControllerClient(BaseClient):
         }
         return self._request('GET', 'check-shared-file', data)
 
+    def download_s3_file(
+        self, bucket: str, filename: str, key: str, secret: str,
+        region: str, storage: str, target_path: str
+    ) -> Union[Dict[str, Any], Dict[str, str]]:
+        """Download an S3/GCS file to a local path on a node.
 
+        :param bucket: S3/GCS bucket URL
+        :param filename: filename in bucket
+        :param key: access key
+        :param secret: access secret
+        :param region: region (for AWS)
+        :param storage: storage type ('aws' or 'gs')
+        :param target_path: local path to save the file
+        :return: The response from the API.
+        """
+        data = {
+            'bucket': bucket,
+            'filename': filename,
+            'key': key,
+            'secret': secret,
+            'region': region,
+            'storage': storage,
+            'target_path': target_path,
+        }
+        return self._request('PUT', 'download-s3-file', data)
+
+    def delete_load_file(
+        self, target_path: str
+    ) -> Union[Dict[str, Any], Dict[str, str]]:
+        """Delete a previously downloaded load file on a node.
+
+        :param target_path: path of the file to delete
+        :return: The response from the API.
+        """
+        return self._request(
+            'PUT', 'delete-load-file', {'target_path': target_path}
+        )
 
 class AppControllerClient(BaseClient):
     """Client for the AppController API.
@@ -503,20 +571,14 @@ class AppControllerClient(BaseClient):
     This class provides methods for interacting with a cmapi special management
     API.
     """
-    def __init__(
-            self, base_url: str = CURRENT_NODE_CMAPI_URL,
-            request_timeout: Optional[float] = None
-    ):
-        """Initialize the NodeControllerClient with the base URL.
 
-        :param base_url: The base URL for the API endpoints,
-                         defaults to CURRENT_NODE_CMAPI_URL
-        :type base_url: str, optional
-        :param request_timeout: request timeout, defaults to None
-        :type request_timeout: Optional[float], optional
+    def _build_url(self, endpoint: str) -> str:
+        """Build URL for AppController endpoints.
+
+        :param endpoint: The API endpoint to call.
+        :return: The full URL for the request.
         """
-        super().__init__(base_url, request_timeout)
-        self.cmd_url = f'{self.base_url}/cmapi/'
+        return f'{self.base_url}/cmapi/{endpoint}'
 
     def get_ready(self) -> Union[Dict[str, Any], Dict[str, str]]:
         """Get CMAPI ready or not.
@@ -524,3 +586,129 @@ class AppControllerClient(BaseClient):
         :return: The response from the API.
         """
         return self._request('GET', 'ready', None, throw_real_exp=True)
+
+
+class UpgradeAgentClient:
+    """Client for communicating with the upgrade agent on a node."""
+
+    def __init__(
+        self,
+        host: str,
+        api_key: str,
+        port: int = UPGRADE_AGENT_PORT,
+        timeout: float = 30.0
+    ):
+        """Initialize the upgrade agent client.
+
+        :param host: Hostname or IP address of the node.
+        :param api_key: API key for authentication.
+        :param port: Port the upgrade agent is listening on.
+        :param timeout: Request timeout in seconds.
+        """
+        self.host = host
+        self.api_key = api_key
+        self.port = port
+        self.timeout = timeout
+        self.base_url = f'https://{host}:{port}'
+        self.logger = logging.getLogger('mcs_cli')
+
+    def _request(self, method: str, path: str, data: dict = None) -> dict:
+        """Make a request to the upgrade agent.
+
+        :param method: HTTP method (GET, POST).
+        :param path: URL path.
+        :param data: Request body data.
+        :return: Response JSON decoded into a dict.
+        :rtype: dict
+        :raises requests.RequestException: On request failure.
+        """
+        url = f'{self.base_url}{path}'
+        headers = {'x-api-key': self.api_key}
+
+        response = requests.request(
+            method=method,
+            url=url,
+            headers=headers,
+            json=data,
+            timeout=self.timeout,
+            verify=False  # Using self-signed certs
+        )
+        if not response.ok:
+            # Log the response body so the caller can see the actual error
+            # returned by the upgrade agent (e.g. traceback on 500).
+            try:
+                body = response.json()
+            except Exception:
+                body = response.text
+            self.logger.error(
+                'Upgrade agent %s %s returned %d: %s',
+                method, url, response.status_code, body,
+            )
+        response.raise_for_status()
+        try:
+            return response.json()
+        except Exception as exc:
+            self.logger.error(
+                'Upgrade agent %s %s returned unparseable response: %s',
+                method, url, response.text,
+            )
+            raise requests.RequestException(
+                f'Unparseable JSON response from {method} {url}: {exc}. '
+                f'Raw response: {response.text}'
+            ) from exc
+
+
+    def health_check(self) -> dict:
+        """Check if the upgrade agent is running and healthy.
+
+        :return: Health status dict with ``status``, ``timestamp``, ``hostname``.
+        :rtype: dict
+        """
+        return self._request('GET', '/health')
+
+    def shutdown(self) -> dict:
+        """Request the upgrade agent to stop.
+
+        :return: Shutdown confirmation dict.
+        :rtype: dict
+        """
+        return self._request('POST', '/shutdown')
+
+    def fix_mariadb_cli_config(self) -> dict:
+        """Fix MariaDB CLI config by removing unsupported options.
+
+        Checks if the mariadb CLI works and patches columnstore.cnf if needed
+        by removing options that are not supported in the current version.
+
+        :return: Dict with ``needed_fix``, ``success``, ``removed_options``, ``error_message``.
+        :rtype: dict
+        """
+        return self._request('POST', '/fix-mariadb-cli-config')
+
+    def fix_columnstore_cnf(self) -> dict:
+        """Fix columnstore.cnf: loose- prefix + merge old user values from .bak.
+
+        :return: Dict with ``success``, ``cnf_path``, ``pkg_backup_path``,
+            ``loose_prefixed``, ``merged_from_backup``, ``error_message``.
+        :rtype: dict
+        """
+        return self._request('POST', '/fix-columnstore-cnf')
+
+    def restart_cmapi(self) -> dict:
+        """Restart the mariadb-columnstore-cmapi systemd service.
+
+        :return: Dict with ``success`` and ``error_message``.
+        """
+        return self._request('POST', '/restart-cmapi')
+
+    def is_running(self) -> bool:
+        """Check if the upgrade agent is running.
+
+        :return: ``True`` if running, otherwise ``False``.
+        :rtype: bool
+        """
+        try:
+            self.health_check()
+            return True
+        except requests.RequestException:
+            return False

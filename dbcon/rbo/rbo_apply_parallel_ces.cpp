@@ -21,21 +21,28 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include "rulebased_optimizer.h"
 
-#include "aggregatecolumn.h"
 #include "constantcolumn.h"
 #include "execplan/calpontselectexecutionplan.h"
 #include "execplan/simplecolumn.h"
 #include "logicoperator.h"
 #include "operator.h"
 #include "predicateoperator.h"
+#include "lib/derived_column.h"
+#include "lib/derived_table.h"
+#include "lib/filter_builders.h"
+#include "lib/parse_tree_ops.h"
 #include "rbo_apply_parallel_ces.h"
 #include "returnedcolumn.h"
 #include "simplefilter.h"
 #include "existsfilter.h"
+#include "outerjoinonfilter.h"
+#include "selectfilter.h"
+#include "simplescalarfilter.h"
 
 namespace optimizer
 {
@@ -73,176 +80,81 @@ bool someAreForeignTables(execplan::CalpontSelectExecutionPlan& csep)
 bool someForeignTablesHasStatisticsAndMbIndex(execplan::CalpontSelectExecutionPlan& csep,
                                               optimizer::RBOptimizerContext& ctx)
 {
-  return std::any_of(
-      csep.tableList().begin(), csep.tableList().end(),
-      [&ctx](const auto& table)
-      {
-        cal_impl_if::SchemaAndTableName schemaAndTableName = {table.schema, table.table};
-        return (!table.isColumnstore() && ctx.getGwi().tableStatisticsMap.find(schemaAndTableName) !=
-                                              ctx.getGwi().tableStatisticsMap.end());
-      });
+  return std::any_of(csep.tableList().begin(), csep.tableList().end(),
+                     [&ctx](const auto& table)
+                     {
+                       cal_impl_if::SchemaAndTableName schemaAndTableName = {table.schema, table.table};
+                       return (!table.isColumnstore() &&
+                               ctx.getGwi().tableStatistics.findStatisticsForATable(schemaAndTableName));
+                     });
 }
 
-// This routine produces a new ParseTree that is AND(lowerBand <= column, column <= upperBand)
+// Helper: fresh SimpleColumn from `column` prototype, with resultType mirrored.
+static execplan::SimpleColumn* cloneKeyColumn(const execplan::SimpleColumn& column)
+{
+  auto* sc = new execplan::SimpleColumn(column);
+  sc->resultType(column.resultType());
+  return sc;
+}
+
+// This routine produces a new ParseTree that is AND(low <= column, column <(=) high)
+// with an OR IS NULL distribution appended for the final range.
 // TODO add engine-independent statistics-derived ranges
 execplan::ParseTree* filtersWithNewRange(execplan::SCSEP& csep, execplan::SimpleColumn& column,
                                          std::pair<uint64_t, uint64_t>& bound, bool isLast)
 {
-  auto tableKeyColumnLeftOp = new execplan::SimpleColumn(column);
-  tableKeyColumnLeftOp->resultType(column.resultType());
+  const execplan::CalpontSystemCatalog::ColType colType = column.resultType();
 
-  // TODO Nobody owns this allocation and cleanup only depends on delete in ParseTree nodes' dtors.
-  auto* filterColLeftOp = new execplan::ConstantColumnUInt(bound.second, 0, 0);
-  // set TZ
-  // There is a question with ownership of the const column
-  // Use exclusive upper bound for intermediate bounds; inclusive for the final bound
-  execplan::SOP ltOp = (isLast) ? boost::make_shared<execplan::Operator>(execplan::PredicateOperator("<="))
-                                : boost::make_shared<execplan::Operator>(execplan::PredicateOperator("<"));
-  ltOp->setOpType(filterColLeftOp->resultType(), tableKeyColumnLeftOp->resultType());
-  ltOp->resultType(ltOp->operationType());
+  // col >= bound.first
+  auto* lowConst = optimizer::lib::makeConstUInt(bound.first);
+  lowConst->resultType(colType);
+  execplan::ParseTree* lowerBound =
+      optimizer::lib::makeCmpFilter(cloneKeyColumn(column), ">=", lowConst);
 
-  auto* sfr = new execplan::SimpleFilter(ltOp, tableKeyColumnLeftOp, filterColLeftOp);
-  // TODO new
-  // TODO remove new and re-use tableKeyColumnLeftOp
-  auto tableKeyColumnRightOp = new execplan::SimpleColumn(column);
-  tableKeyColumnRightOp->resultType(column.resultType());
-  // TODO hardcoded column type and value
-  auto* filterColRightOp = new execplan::ConstantColumnUInt(bound.first, 0, 0);
+  // col <(=) bound.second
+  auto* highConst = optimizer::lib::makeConstUInt(bound.second);
+  highConst->resultType(colType);
+  execplan::ParseTree* upperBound =
+      optimizer::lib::makeCmpFilter(cloneKeyColumn(column), isLast ? "<=" : "<", highConst);
 
-  execplan::SOP gtOp = boost::make_shared<execplan::Operator>(execplan::PredicateOperator(">="));
-  gtOp->setOpType(filterColRightOp->resultType(), tableKeyColumnRightOp->resultType());
-  gtOp->resultType(gtOp->operationType());
-
-  // TODO new
-  auto* sfl = new execplan::SimpleFilter(gtOp, tableKeyColumnRightOp, filterColRightOp);
-
-  // TODO new
-  execplan::ParseTree* ptp = new execplan::ParseTree(new execplan::LogicOperator("and"));
-  ptp->right(sfr);
-  ptp->left(sfl);
-
-  // For the last range, add OR IS NULL to handle NULL values
+  execplan::ParseTree* range;
   if (isLast)
   {
-    // Create IS NULL filter: column IS NULL
-    auto* nullCheckColumn1 = new execplan::SimpleColumn(column);
-    nullCheckColumn1->resultType(column.resultType());
-    auto* nullCheckColumn2 = new execplan::SimpleColumn(column);
-    nullCheckColumn2->resultType(column.resultType());
-
-    auto* nullFilter1 = new execplan::SimpleFilter();
-    execplan::SOP isNullOp1 = boost::make_shared<execplan::Operator>(execplan::PredicateOperator("isnull"));
-    isNullOp1->setOpType(nullCheckColumn1->resultType(), nullCheckColumn1->resultType());
-    isNullOp1->resultType(isNullOp1->operationType());
-    nullFilter1->op(isNullOp1);
-    nullFilter1->lhs(nullCheckColumn1);
-    auto* nullConstant1 = new execplan::ConstantColumnNull();
-    nullConstant1->resultType(nullCheckColumn1->resultType());
-    nullFilter1->rhs(nullConstant1);
-
-    auto* nullFilter2 = new execplan::SimpleFilter();
-    execplan::SOP isNullOp2 = boost::make_shared<execplan::Operator>(execplan::PredicateOperator("isnull"));
-    isNullOp2->setOpType(nullCheckColumn2->resultType(), nullCheckColumn2->resultType());
-    isNullOp2->resultType(isNullOp2->operationType());
-    nullFilter2->op(isNullOp2);
-    nullFilter2->lhs(nullCheckColumn2);
-    auto* nullConstant2 = new execplan::ConstantColumnNull();
-    nullConstant2->resultType(nullCheckColumn2->resultType());
-    nullFilter2->rhs(nullConstant2);
-
-    // Transform (A AND B) OR C to (A OR C) AND (B OR C)
-    // Left side of original AND: sfl (col >= X)
-    execplan::ParseTree* leftOrNull = new execplan::ParseTree(new execplan::LogicOperator("or"));
-    leftOrNull->left(new execplan::ParseTree(sfl));
-    leftOrNull->right(new execplan::ParseTree(nullFilter1));
-
-    // Right side of original AND: sfr (col <= Y)
-    execplan::ParseTree* rightOrNull = new execplan::ParseTree(new execplan::LogicOperator("or"));
-    rightOrNull->left(new execplan::ParseTree(sfr));
-    rightOrNull->right(new execplan::ParseTree(nullFilter2));
-
-    // Final: (A OR C) AND (B OR C)
-    execplan::ParseTree* finalAnd = new execplan::ParseTree(new execplan::LogicOperator("and"));
-    finalAnd->left(leftOrNull);
-    finalAnd->right(rightOrNull);
-    ptp = finalAnd;
+    // For the last range distribute OR IS NULL over both sides so NULLs are
+    // retained in the final UNION unit: (lower OR col IS NULL) AND (upper OR col IS NULL).
+    execplan::ParseTree* nullFilter1 = optimizer::lib::makeIsNullFilter(cloneKeyColumn(column));
+    execplan::ParseTree* nullFilter2 = optimizer::lib::makeIsNullFilter(cloneKeyColumn(column));
+    range = optimizer::lib::andWith(optimizer::lib::orWith(lowerBound, nullFilter1),
+                                    optimizer::lib::orWith(upperBound, nullFilter2));
   }
-
-  auto* currentFilters = csep->filters();
-  if (currentFilters)
+  else
   {
-    execplan::ParseTree* andWithExistingFilters =
-        new execplan::ParseTree(new execplan::LogicOperator("and"), currentFilters, ptp);
-    return andWithExistingFilters;
+    range = optimizer::lib::andWith(lowerBound, upperBound);
   }
 
-  return ptp;
+  return optimizer::lib::andWith(csep->filters(), range);
 }
 
 // Looking for a projected column that comes first in an available index and has EI statistics
 // INV nullptr signifies that no suitable column was found
-execplan::SimpleColumn* findSuitableKeyColumn(execplan::CalpontSelectExecutionPlan& csep,
-                                              execplan::CalpontSystemCatalog::TableAliasName& targetTable,
-                                              optimizer::RBOptimizerContext& ctx)
-{
-  // TODO supply a list of suitable columns from a higher level
-  for (auto& rc : csep.returnedCols())
-  {
-    // TODO extract SC from RC
-    auto* simpleColumn = dynamic_cast<execplan::SimpleColumn*>(rc.get());
-    if (simpleColumn)
-    {
-      execplan::CalpontSystemCatalog::TableAliasName rcTable(
-          simpleColumn->schemaName(), simpleColumn->tableName(), simpleColumn->tableAlias(), "", false);
-      if (!targetTable.weakerEq(rcTable))
-      {
-        continue;
-      }
-      cal_impl_if::SchemaAndTableName schemaAndTableName = {simpleColumn->schemaName(),
-                                                            simpleColumn->tableName()};
-
-      auto columnStatistics = ctx.getGwi().findStatisticsForATable(schemaAndTableName);
-      if (!columnStatistics)
-      {
-        continue;
-      }
-      auto columnStatisticsIt = columnStatistics->find(simpleColumn->columnName());
-      if (columnStatisticsIt != columnStatistics->end())
-      {
-        return simpleColumn;
-      }
-    }
-  }
-
-  return nullptr;
-}
-
-// TBD
-Histogram_json_hb* chooseStatisticsToUse(std::vector<Histogram_json_hb*>& columnStatisticsVec)
-{
-  return columnStatisticsVec.front();
-}
-
-// Looking for a projected column that comes first in an available index and has EI statistics
-// INV nullptr signifies that no suitable column was found
-std::optional<std::pair<execplan::SimpleColumn&, Histogram_json_hb*>> chooseKeyColumnAndStatistics(
+std::optional<cal_impl_if::ColumnStatistics*> chooseKeyColumnAndStatistics(
     execplan::CalpontSystemCatalog::TableAliasName& targetTable, optimizer::RBOptimizerContext& ctx)
 {
   cal_impl_if::SchemaAndTableName schemaAndTableName = {targetTable.schema, targetTable.table};
 
-  auto tableColumnsStatisticsIt = ctx.getGwi().tableStatisticsMap.find(schemaAndTableName);
-  if (tableColumnsStatisticsIt == ctx.getGwi().tableStatisticsMap.end() ||
-      tableColumnsStatisticsIt->second.empty())
+  auto tableColumnsStatisticsOpt = ctx.getGwi().tableStatistics.findStatisticsForATable(schemaAndTableName);
+  if (!tableColumnsStatisticsOpt)
   {
     return std::nullopt;
   }
 
-  // TODO take some column and some stats for it!!!
-  for (auto& [columnName, scAndStatisticsVec] : tableColumnsStatisticsIt->second)
+  auto tableColumnsStatistics = tableColumnsStatisticsOpt.value();
+
+  // TODO this algo now returns the first column and stats
+  // for it but it should consider all columns available
+  for (auto& [columnName, columnStatistics] : *tableColumnsStatistics)
   {
-    auto& [sc, columnStatisticsVec] = scAndStatisticsVec;
-    auto* columnStatistics = chooseStatisticsToUse(columnStatisticsVec);
-    return {{sc, columnStatistics}};
+    return {&columnStatistics};
   }
 
   return std::nullopt;
@@ -255,41 +167,40 @@ bool parallelCESFilter(execplan::CalpontSelectExecutionPlan& csep, optimizer::RB
 {
   // TODO filter out CSEPs with orderBy, groupBy, having || or clean up OB,GB,HAVING cloning CSEP
   // Filter out tables that were re-written.
-  return someAreForeignTables(csep) && someForeignTablesHasStatisticsAndMbIndex(csep, ctx);
+  bool someFT = someAreForeignTables(csep);
+  bool someFTSI = someForeignTablesHasStatisticsAndMbIndex(csep, ctx);
+  return someFT && someFTSI;
 }
 
-// Populates range bounds based on column statistics
-// Returns optional with bounds if successful, nullopt otherwise
+uint64_t decodeU64(const std::string& bytes)
+{
+  uint64_t v = 0;
+  const size_t n = std::min<size_t>(bytes.size(), sizeof(uint64_t));
+  if (n)
+    std::memcpy(&v, bytes.data(), n);
+  return v;
+}
+
+// Populates range bounds based on histogram.
+// INV histogram != nullptr && histogram->get_json_histogram().empty() is enforced in the caller.
 template <typename T>
-std::optional<details::FilterRangeBounds<T>> populateRangeBounds(Histogram_json_hb* columnStatistics,
-                                                                 optimizer::RBOptimizerContext& ctx)
+std::optional<details::FilterRangeBounds<T>> populateRangeBoundsFromHistogram(
+    cal_impl_if::ColumnStatistics& columnStatistics, size_t maxParallelFactor)
 {
   details::FilterRangeBounds<T> bounds;
-
-  // Guard: empty histogram
-  if (!columnStatistics || columnStatistics->get_json_histogram().empty())
-    return std::nullopt;
-
-  auto decodeU64 = [](const std::string& bytes) -> uint64_t
-  {
-    uint64_t v = 0;
-    const size_t n = std::min<size_t>(bytes.size(), sizeof(uint64_t));
-    if (n)
-      std::memcpy(&v, bytes.data(), n);
-    return v;
-  };
+  auto* histogram = columnStatistics.getHistogram();
 
   // Get parallel factor from context
-  size_t maxParallelFactor = ctx.getCesOptimizationParallelFactor();
-  size_t numberOfUnionUnits = std::min(columnStatistics->get_json_histogram().size(), maxParallelFactor);
-  size_t numberOfBucketsPerUnionUnit = columnStatistics->get_json_histogram().size() / numberOfUnionUnits;
+  // TODO These calls are abstraction leak from MDB so better replace with own structs.
+  size_t numberOfUnionUnits = std::min(histogram->get_json_histogram().size(), maxParallelFactor);
+  size_t numberOfBucketsPerUnionUnit = histogram->get_json_histogram().size() / numberOfUnionUnits;
 
   // Loop over buckets to produce filter ranges
   // NB Currently Histogram_json_hb has the last bucket that has end as its start
   for (size_t i = 0; i < numberOfUnionUnits - 1; ++i)
   {
-    auto bucket = columnStatistics->get_json_histogram().begin() + i * numberOfBucketsPerUnionUnit;
-    auto endBucket = columnStatistics->get_json_histogram().begin() + (i + 1) * numberOfBucketsPerUnionUnit;
+    auto bucket = histogram->get_json_histogram().begin() + i * numberOfBucketsPerUnionUnit;
+    auto endBucket = histogram->get_json_histogram().begin() + (i + 1) * numberOfBucketsPerUnionUnit;
     T currentLowerBound = static_cast<T>(decodeU64(bucket->start_value));
     T currentUpperBound = static_cast<T>(decodeU64(endBucket->start_value));
     bounds.push_back({currentLowerBound, currentUpperBound});
@@ -299,15 +210,15 @@ std::optional<details::FilterRangeBounds<T>> populateRangeBounds(Histogram_json_
   if (numberOfUnionUnits >= 1)
   {
     auto lastChunkIndex = (numberOfUnionUnits - 1) * numberOfBucketsPerUnionUnit;
-    if (lastChunkIndex < columnStatistics->get_json_histogram().size())
+    if (lastChunkIndex < histogram->get_json_histogram().size())
     {
-      auto lastStartBucket = columnStatistics->get_json_histogram().begin() + lastChunkIndex;
+      auto lastStartBucket = histogram->get_json_histogram().begin() + lastChunkIndex;
       T finalLowerBound = static_cast<T>(decodeU64(lastStartBucket->start_value));
 
       T finalUpperBound = std::numeric_limits<T>::max();
-      if (!columnStatistics->get_last_bucket_end_endp().empty())
+      if (!histogram->get_last_bucket_end_endp().empty())
       {
-        finalUpperBound = static_cast<T>(decodeU64(columnStatistics->get_last_bucket_end_endp()));
+        finalUpperBound = static_cast<T>(decodeU64(histogram->get_last_bucket_end_endp()));
       }
       bounds.push_back({finalLowerBound, finalUpperBound});
     }
@@ -322,6 +233,72 @@ std::optional<details::FilterRangeBounds<T>> populateRangeBounds(Histogram_json_
   return bounds;
 }
 
+// Populates range bounds based on min/max assuming that the column values are uniformly distributed.
+// This statistics is used for PK columns in engine-independent stats in MDB.
+// NB The current version supports only numeric columns up to BIGNT.
+template <typename T>
+std::optional<details::FilterRangeBounds<T>> populateRangeBoundsFromEquallyDistributedRange(
+    cal_impl_if::ColumnStatistics& columnStatistics, size_t maxParallelFactor)
+{
+  // TODOThis should be protected by constexpr checks on types, mb concepts.
+  T minValue = 0;
+  T maxValue = 0;
+
+  // TODO consider to move into a ColumnStatistics method.
+  if constexpr (std::is_integral_v<T> && std::is_unsigned_v<T>)
+  {
+    minValue = columnStatistics.getUIntMinValue().value();
+    maxValue = columnStatistics.getUIntMaxValue().value();
+  }
+  else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>)
+  {
+    minValue = columnStatistics.getIntMinValue().value();
+    maxValue = columnStatistics.getIntMaxValue().value();
+  }
+
+  if (minValue >= maxValue)
+  {
+    return std::nullopt;
+  }
+
+  auto distance = maxValue - minValue;
+  auto step = distance / maxParallelFactor;
+
+  details::FilterRangeBounds<T> bounds;
+  for (size_t i = 0; i < maxParallelFactor; ++i)
+  {
+    bounds.push_back({minValue + i * step, minValue + (i + 1) * step});
+  }
+
+  if (!bounds.empty())
+  {
+    bounds.front().first = std::numeric_limits<T>::lowest();
+    bounds.back().second = maxValue;
+  }
+
+  return bounds;
+}
+
+// Populates range bounds based on column statistics
+// Returns optional with bounds if successful, nullopt otherwise
+template <typename T>
+std::optional<details::FilterRangeBounds<T>> populateRangeBounds(
+    cal_impl_if::ColumnStatistics& columnStatistics, size_t& maxParallelFactor)
+{
+  // Guard: empty histogram or no min/max values
+  if (columnStatistics.hasNonEmptyHistogram())
+  {
+    return populateRangeBoundsFromHistogram<T>(columnStatistics, maxParallelFactor);
+  }
+
+  if (columnStatistics.hasMinAndMaxRangeValues())
+  {
+    return populateRangeBoundsFromEquallyDistributedRange<T>(columnStatistics, maxParallelFactor);
+  }
+
+  return std::nullopt;
+}
+
 // TODO char and other numerical types support
 execplan::CalpontSelectExecutionPlan::SelectList makeUnionFromTable(
     execplan::CalpontSelectExecutionPlan& csep, execplan::CalpontSystemCatalog::TableAliasName& table,
@@ -331,26 +308,31 @@ execplan::CalpontSelectExecutionPlan::SelectList makeUnionFromTable(
 
   // SC type controls an integral type used to produce suitable filters. The continuation of this function
   // should become a template function based on SC type.
-  auto keyColumnAndStatistics = chooseKeyColumnAndStatistics(table, ctx);
-  if (!keyColumnAndStatistics)
+  auto columnStatisticsOpt = chooseKeyColumnAndStatistics(table, ctx);
+  if (!columnStatisticsOpt)
   {
     return unionVec;
   }
 
-  auto& [keyColumn, columnStatistics] = keyColumnAndStatistics.value();
+  auto& columnStatistics = *columnStatisticsOpt.value();
 
-  std::cout << "makeUnionFromTable keyColumn " << keyColumn.toString() << std::endl;
-  std::cout << "makeUnionFromTable RC front " << csep.returnedCols().front()->toString() << std::endl;
+  execplan::SimpleColumn keyColumn(columnStatistics.getColumn()); // copying because we have to modify it.
+
+  keyColumn.tableAlias(table.alias); // assigns correct alias
+  keyColumn.data("");                // force recomputation of data() - SQL representation (for foreign query)
+
+  size_t configuredMaxParallelFactor = ctx.getCesOptimizationParallelFactor();
 
   // TODO char and other numerical types support
-  auto boundsOpt = populateRangeBounds<uint64_t>(columnStatistics, ctx);
+  // TODO signed numerical types support
+  using SCIntegralType = uint64_t;
+  auto boundsOpt = populateRangeBounds<SCIntegralType>(columnStatistics, configuredMaxParallelFactor);
   if (!boundsOpt.has_value())
   {
     return unionVec;
   }
 
   auto& bounds = boundsOpt.value();
-  std::cout << "Bounds generated: " << bounds.size() << std::endl;
 
   // These bounds produce low <= col < high
   if (bounds.size() > 1)
@@ -376,7 +358,6 @@ execplan::CalpontSelectExecutionPlan::SelectList makeUnionFromTable(
     clonedCSEP->filters(filter);
     unionVec.push_back(clonedCSEP);
   }
-  std::cout << "Union units created: " << unionVec.size() << std::endl;
 
   return unionVec;
 }
@@ -386,7 +367,9 @@ execplan::SCSEP createDerivedTableFromTable(execplan::CalpontSelectExecutionPlan
                                             const std::string& tableAlias, optimizer::RBOptimizerContext& ctx,
                                             SCToPosCounterMap& sCsAndTheirPositions)
 {
-  auto derivedSCEP = csep.cloneForTableWORecursiveSelectsGbObHaving(table, false);
+  auto newAliasedTable(table);
+  newAliasedTable.alias = tableAlias;
+  auto derivedSCEP = csep.cloneForTableWORecursiveSelectsGbObHaving(newAliasedTable, false);
   // update returned columns using SC -> position map.
   std::vector<execplan::SimpleColumn*> projectionSCs(sCsAndTheirPositions.size(), nullptr);
   for (auto [sc, colPosition] : sCsAndTheirPositions)
@@ -425,9 +408,7 @@ execplan::SCSEP createDerivedTableFromTable(execplan::CalpontSelectExecutionPlan
         *derivedCSEP, const_cast<execplan::CalpontSystemCatalog::TableAliasName&>(table), ctx);
 
     // TODO add original alias to support multiple same name tables
-    derivedSCEP->location(execplan::CalpontSelectExecutionPlan::FROM);
-    derivedSCEP->subType(execplan::CalpontSelectExecutionPlan::FROM_SUBS);
-    derivedSCEP->derivedTbAlias(tableAlias);
+    optimizer::lib::promoteCSEPToDerived(derivedSCEP.get(), tableAlias);
 
     derivedSCEP->unionVec().insert(derivedSCEP->unionVec().end(), additionalUnionVec.begin(),
                                    additionalUnionVec.end());
@@ -439,19 +420,8 @@ execplan::SCSEP createDerivedTableFromTable(execplan::CalpontSelectExecutionPlan
 void updateScToUseRewrittenDerived(execplan::SimpleColumn* sc, const std::string& newTableAlias,
                                    const uint32_t colPosition, std::optional<std::string> scAlias)
 {
-  sc->schemaName("");
-  // For derived tables, leave tableName empty; use tableAlias/derivedTable to reference it
-  sc->tableName("");
-  sc->tableAlias(newTableAlias);
-  sc->derivedTable(newTableAlias);
-
-  sc->colPosition(colPosition);
-  sc->isColumnStore(true);
-
-  if (scAlias)
-  {
-    sc->alias(scAlias.value());
-  }
+  optimizer::lib::rebindSCToDerivedInPlace(sc, newTableAlias, static_cast<int64_t>(colPosition),
+                                           std::move(scAlias));
 }
 
 std::pair<uint32_t, bool> findOrInsertColumnPosition(execplan::SimpleColumn* sc,
@@ -479,7 +449,11 @@ execplan::SimpleColumn* cloneSCForDerivedProjection(execplan::SimpleColumn* sc)
 void tryToUpdateScToUseRewrittenDerived(
     execplan::SimpleColumn* sc, optimizer::TableAliasToNewAliasAndSCPositionsMap& tableAliasToSCPositionsMap)
 {
-  auto tableAliasToSCPositionsIt = tableAliasToSCPositionsMap.find(*sc->singleTable());
+  auto singleTable = sc->singleTable();
+  if (!singleTable)
+    return;
+
+  auto tableAliasToSCPositionsIt = tableAliasToSCPositionsMap.find(*singleTable);
 
   if (tableAliasToSCPositionsIt != tableAliasToSCPositionsMap.end())
   {
@@ -546,22 +520,39 @@ SCsAndTheirProjectionPositions findPositionsForExtraSCs(
 bool applyParallelCES(execplan::CalpontSelectExecutionPlan& csep, optimizer::RBOptimizerContext& ctx)
 {
   auto tables = csep.tableList();
+
   execplan::CalpontSelectExecutionPlan::TableList newTableList;
   // TODO support CSEPs with derived tables
   execplan::CalpontSelectExecutionPlan::SelectList newDerivedTableList;
   bool ruleMustBeApplied = false;
-  optimizer::TableAliasToNewAliasAndSCPositionsMap tableAliasToSCPositionsMap;
+
+  // Get reference to accumulated map from outer queries - used for updating correlated columns
+  // that reference tables from outer query
+  optimizer::TableAliasToNewAliasAndSCPositionsMap& accumulatedMap = ctx.getAccumulatedTableAliasMap();
+
+  // Local map for THIS CSEP's tables - subquery creates its OWN derived tables
+  // We insert local tables here AND into accumulatedMap
+  // Column updates will modify entries in accumulatedMap (which includes local tables)
+  // Then we copy back local table entries for derived table creation
 
   // 1st pass over tables to create derived tables placeholders to collect
-  // SCs to be updated
+  // SCs to be updated - each CSEP creates its OWN derived tables
+  std::vector<execplan::CalpontSystemCatalog::TableAliasName> localTables;
+  // Local map for THIS CSEP's tables only - separate from accumulated map
+  optimizer::TableAliasToNewAliasAndSCPositionsMap localTableMap;
+
   for (auto& table : tables)
   {
     cal_impl_if::SchemaAndTableName schemaAndTableName = {table.schema, table.table};
     auto anyColumnStatistics = ctx.getGwi().findStatisticsForATable(schemaAndTableName);
     if (!table.isColumnstore() && anyColumnStatistics)
     {
+      // Create NEW derived table for THIS CSEP's table
+      // Each CSEP (including subqueries) creates its OWN derived tables
       std::string tableAlias = getRewrittenSubTableAlias(table, ctx);
-      tableAliasToSCPositionsMap.insert({table, {tableAlias, {}, 0}});
+      // Add to LOCAL map - this CSEP's own derived tables
+      localTableMap.insert({table, {tableAlias, {}, 0}});
+      localTables.push_back(table);
       execplan::CalpontSystemCatalog::TableAliasName tn = execplan::make_aliasview("", "", tableAlias, "");
       newTableList.push_back(tn);
       ruleMustBeApplied = true;
@@ -571,6 +562,23 @@ bool applyParallelCES(execplan::CalpontSelectExecutionPlan& csep, optimizer::RBO
       newTableList.push_back(table);
     }
   }
+
+  // Create a WORKING map for this CSEP's column updates
+  // Start with local tables, then add outer query tables (local takes priority)
+  // This ensures:
+  // 1. Local tables use THIS CSEP's derived tables
+  // 2. Correlated columns from outer query use outer query's derived tables
+  // 3. We don't modify accumulatedMap (which would affect outer query)
+  optimizer::TableAliasToNewAliasAndSCPositionsMap workingMap = localTableMap;
+
+  // Add outer query mappings for correlated columns (only if not already in local map)
+  for (auto& [k, v] : accumulatedMap)
+  {
+    workingMap.insert({k, v});  // insert() won't overwrite existing local entries
+  }
+
+  // Use workingMap for all column updates in this CSEP
+  optimizer::TableAliasToNewAliasAndSCPositionsMap& tableAliasToSCPositionsMap = workingMap;
 
   // 2nd pass over RCs to update RCs with derived table SCs in projection
   execplan::CalpontSelectExecutionPlan::ReturnedColumnList newReturnedColumns;
@@ -619,16 +627,45 @@ bool applyParallelCES(execplan::CalpontSelectExecutionPlan& csep, optimizer::RBO
     {
       if (!root)
         return;
-      // Walker to process ExistsFilter nodes
+      // Walker to process ExistsFilter, SimpleScalarFilter, and SelectFilter nodes
       auto walker = [](const execplan::ParseTree* n, void* obj)
       {
         auto* ef = dynamic_cast<execplan::ExistsFilter*>(n->data());
-        if (!ef)
+        auto* ssf = dynamic_cast<execplan::SimpleScalarFilter*>(n->data());
+        auto* sf = dynamic_cast<execplan::SelectFilter*>(n->data());
+        if (!ef && !ssf && !sf)
           return;
+
         auto* mapPtr = static_cast<optimizer::TableAliasToNewAliasAndSCPositionsMap*>(obj);
         auto& map = *mapPtr;
-        auto sub = ef->sub();
+
+        // Get the subquery
+        auto sub = ef ? ef->sub() : (ssf ? ssf->sub() : sf->sub());
+
+        // Build a set of subquery's own table aliases to distinguish outer query columns
+        std::set<std::string> subqueryTableAliases;
         if (sub)
+        {
+          for (auto& t : sub->tableList())
+          {
+            subqueryTableAliases.insert(t.alias);
+          }
+        }
+
+        // Helper to check if a column belongs to outer query (not subquery's own tables)
+        auto isOuterQueryColumn = [&subqueryTableAliases](execplan::SimpleColumn* sc) -> bool
+        {
+          const std::string& alias = sc->tableAlias();
+          // Skip already rewritten columns
+          if (alias.find("$added_sub_") != std::string::npos)
+            return false;
+          // Column is from outer query if it's NOT in subquery's table list
+          return subqueryTableAliases.count(alias) == 0;
+        };
+
+        // For ExistsFilter (used for NOT IN), correlated outer query columns are in sub->filters()
+        // We need to rewrite ONLY outer query columns, not subquery's own columns
+        if (ef && sub)
         {
           if (auto subFilters = sub->filters())
           {
@@ -636,18 +673,26 @@ bool applyParallelCES(execplan::CalpontSelectExecutionPlan& csep, optimizer::RBO
             subFilters->walk(execplan::getSimpleColsExtended, &subSCs);
             for (auto* sc : subSCs)
             {
-              if (sc)
+              if (sc && isOuterQueryColumn(sc))
+              {
                 tryToUpdateScToUseRewrittenDerived(sc, map);
+              }
             }
           }
-          if (auto subHaving = sub->having())
+        }
+
+        // For SelectFilter, update the outer query columns being compared
+        if (sf)
+        {
+          for (const auto& col : sf->cols())
           {
-            std::vector<execplan::SimpleColumn*> subSCs;
-            subHaving->walk(execplan::getSimpleColsExtended, &subSCs);
-            for (auto* sc : subSCs)
+            col->setSimpleColumnListExtended();
+            for (auto* sc : col->simpleColumnListExtended())
             {
               if (sc)
+              {
                 tryToUpdateScToUseRewrittenDerived(sc, map);
+              }
             }
           }
         }
@@ -660,23 +705,17 @@ bool applyParallelCES(execplan::CalpontSelectExecutionPlan& csep, optimizer::RBO
     if (having)
       updateExistsCorrelated(having);
 
-    // 7th pass over tables to create derived CSEP with the collected SCs
-    for (auto& table : tables)
+    // 7th pass over LOCAL tables to create derived CSEP with the collected SCs
+    // Create derived tables only for LOCAL tables (this CSEP's own tables)
+    for (auto& table : localTables)
     {
-      cal_impl_if::SchemaAndTableName schemaAndTableName = {table.schema, table.table};
-      if (!table.isColumnstore())
+      // Get the mapping from accumulatedMap (where column updates happened)
+      auto tableIt = tableAliasToSCPositionsMap.find(table);
+      if (tableIt != tableAliasToSCPositionsMap.end())
       {
-        auto produceDerivedTableIt = tableAliasToSCPositionsMap.find(table);
-        if (produceDerivedTableIt != tableAliasToSCPositionsMap.end())
-        {
-          auto& [newTableAlias, SCToPosCounterMap, unused] = produceDerivedTableIt->second;
-          auto derivedSCEP = createDerivedTableFromTable(csep, table, newTableAlias, ctx, SCToPosCounterMap);
-          newDerivedTableList.push_back(std::move(derivedSCEP));
-        }
-      }
-      else
-      {
-        newTableList.push_back(table);
+        auto& [newTableAlias, SCToPosCounterMap, unused] = tableIt->second;
+        auto derivedSCEP = createDerivedTableFromTable(csep, table, newTableAlias, ctx, SCToPosCounterMap);
+        newDerivedTableList.push_back(std::move(derivedSCEP));
       }
     }
 
@@ -684,6 +723,17 @@ bool applyParallelCES(execplan::CalpontSelectExecutionPlan& csep, optimizer::RBO
     // Replace table list with new table list populated with union units
     csep.tableList(newTableList);
     csep.returnedCols(newReturnedColumns);
+
+    // Update accumulatedMap with this CSEP's local tables for subqueries to use
+    // This must happen AFTER column updates so subqueries see the correct mappings
+    for (auto& table : localTables)
+    {
+      auto tableIt = workingMap.find(table);
+      if (tableIt != workingMap.end())
+      {
+        accumulatedMap.insert_or_assign(table, tableIt->second);
+      }
+    }
   }
   return ruleMustBeApplied;
 }

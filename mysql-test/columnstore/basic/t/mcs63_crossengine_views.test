@@ -15,26 +15,13 @@ if (!$MASTER_MYPORT)
 DROP DATABASE IF EXISTS mcs63_db;
 --enable_warnings
 
+--disable_query_log
+SET collation_server = 'utf8mb4_general_ci';
+--enable_query_log
+
 CREATE DATABASE mcs63_db;
 USE mcs63_db;
-
-#
-# Enable cross engine join
-# Configure user and password in Columnstore.xml file
-#
---exec $MCS_MCSSETCONFIG CrossEngineSupport User 'cejuser'
---exec $MCS_MCSSETCONFIG CrossEngineSupport Password 'Vagrant1|0000001'
---exec $MCS_MCSSETCONFIG CrossEngineSupport Port $MASTER_MYPORT
-
-#
-# Create corresponding in the server
-#
---disable_warnings
-CREATE USER IF NOT EXISTS'cejuser'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
---enable_warnings
-GRANT ALL PRIVILEGES ON *.* TO 'cejuser'@'localhost';
-FLUSH PRIVILEGES;
-
+--source ../include/cross_engine.inc
 # Create tables with Innodb and Columnstore engines
 CREATE TABLE t1 (t1_int INT, t1_char CHAR(5))ENGINE=Innodb;
 CREATE TABLE t2 (t2_int INT, t2_char CHAR(5))ENGINE=Columnstore;
@@ -145,10 +132,10 @@ DROP VIEW v1;
 CREATE VIEW v1 AS SELECT * FROM t1;
 CREATE VIEW v2 AS SELECT * FROM t2;
 INSERT INTO tt SELECT v1.id*100+v1.id, CONCAT(v1.fname,'+',v2.fname) FROM v1,v2 WHERE v1.id=v2.id;
-SELECT * FROM tt;
+SELECT * FROM tt ORDER BY fname;
 DROP VIEW v1,v2;
 DROP TABLE tt,t2,t1;
 
 # Clean UP
-DROP USER 'cejuser'@'localhost';
+--source ../include/drop_cross_engine.inc
 DROP DATABASE mcs63_db;

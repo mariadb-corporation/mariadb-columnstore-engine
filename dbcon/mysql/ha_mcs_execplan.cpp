@@ -31,6 +31,7 @@
 #include <vector>
 #include <map>
 #include <limits>
+#include "idberrorinfo.h"
 #include "messagelog.h"
 
 #include <string.h>
@@ -41,6 +42,7 @@
 #include <boost/thread.hpp>
 
 #include "errorids.h"
+#include "mysqld_error.h"
 using namespace logging;
 
 #define PREFER_MY_CONFIG_H
@@ -75,8 +77,9 @@ using namespace cal_impl_if;
 #include "logicoperator.h"
 #include "outerjoinonfilter.h"
 #include "predicateoperator.h"
-#include "rewrites.h"
+#include "check_filters_limit.h"
 #include "rowcolumn.h"
+#include "rbo_decorrelate_outer_join_sub.h"
 #include "rulebased_optimizer.h"
 #include "simplecolumn_decimal.h"
 #include "simplecolumn_int.h"
@@ -867,15 +870,23 @@ uint32_t buildJoin(gp_walk_info& gwi, List<TABLE_LIST>& join_list,
         for (Item* expr : tableOnExprList)
         {
           expr->traverse_cond(gp_walk, &gwi_outer, Item::POSTFIX);
+        }
 
-          // Error out subquery in outer join on filter for now
-          if (gwi_outer.hasSubSelect)
-          {
-            gwi.fatalParseError = true;
-            gwi.parseErrorText = IDBErrorInfo::instance()->errorMsg(ERR_OUTER_JOIN_SUBSELECT);
-            setError(gwi.thd, ER_INTERNAL_ERROR, gwi.parseErrorText);
-            return -1;
-          }
+        // MCOL-4250: the executor cannot currently evaluate a scalar
+        // subquery filter inside an OUTER JOIN ON clause.  Instead of
+        // erroring out here we let the plan be built and rely on the RBO
+        // rule `decorrelate_outer_join_sub` to rewrite the subquery into an
+        // equi-join against a GROUP-BY derived table.  Any subselect CSEPs
+        // collected while walking the ON clause must be propagated back to
+        // the outer gwi so they end up in csep->subSelectList().  If the
+        // rule is unable to rewrite a particular case the post-RBO
+        // validator in cs_get_select_plan() still emits IDB-1015.
+        if (gwi_outer.hasSubSelect)
+        {
+          gwi.hasSubSelect = true;
+          gwi.subselectList.insert(gwi.subselectList.end(),
+                                   gwi_outer.subselectList.begin(),
+                                   gwi_outer.subselectList.end());
         }
 
         // build outerjoinon filter
@@ -1369,22 +1380,24 @@ bool buildPredicateItem(Item_func* ifp, gp_walk_info* gwip)
   else if (ifp->functype() == Item_func::IN_FUNC)
   {
     idbassert(gwip->rcWorkStack.size() >= 2);
-    ReturnedColumn* rhs = gwip->rcWorkStack.top();
+    std::unique_ptr<ReturnedColumn> rhs(gwip->rcWorkStack.top());
     gwip->rcWorkStack.pop();
-    ReturnedColumn* lhs = gwip->rcWorkStack.top();
+    std::unique_ptr<ReturnedColumn> lhs(gwip->rcWorkStack.top());
     gwip->rcWorkStack.pop();
 
     // @bug3038
-    RowColumn* rrhs = dynamic_cast<RowColumn*>(rhs);
-    RowColumn* rlhs = dynamic_cast<RowColumn*>(lhs);
+    RowColumn* rrhs = dynamic_cast<RowColumn*>(rhs.get());
+    RowColumn* rlhs = dynamic_cast<RowColumn*>(lhs.get());
 
     if (rrhs && rlhs)
     {
+      rhs.release();  // buildRowColumnFilter takes ownership
+      lhs.release();
       return buildRowColumnFilter(gwip, rrhs, rlhs, ifp);
     }
 
-    ConstantColumn* crhs = dynamic_cast<ConstantColumn*>(rhs);
-    ConstantColumn* clhs = dynamic_cast<ConstantColumn*>(lhs);
+    ConstantColumn* crhs = dynamic_cast<ConstantColumn*>(rhs.get());
+    ConstantColumn* clhs = dynamic_cast<ConstantColumn*>(lhs.get());
 
     if (!crhs || !clhs)
     {
@@ -1411,11 +1424,10 @@ bool buildPredicateItem(Item_func* ifp, gp_walk_info* gwip)
     sop.reset(new PredicateOperator(eqop));
     SRCP scsp = gwip->scsp;
     idbassert(scsp.get() != nullptr);
-    // sop->setOpType(gwip->scsp->resultType(), rhs->resultType());
     sop->setOpType(scsp->resultType(), rhs->resultType());
     ConstantFilter* cf = 0;
 
-    cf = new ConstantFilter(sop, scsp->clone(), lhs);
+    cf = new ConstantFilter(sop, scsp->clone(), lhs.release());
     sop.reset(new LogicOperator(cmbop));
     cf->op(sop);
     sop.reset(new PredicateOperator(eqop));
@@ -1424,15 +1436,18 @@ bool buildPredicateItem(Item_func* ifp, gp_walk_info* gwip)
 
     while (!gwip->rcWorkStack.empty())
     {
-      lhs = gwip->rcWorkStack.top();
+      std::unique_ptr<ReturnedColumn> val(gwip->rcWorkStack.top());
 
-      if (dynamic_cast<ConstantColumn*>(lhs) == 0)
+      if (dynamic_cast<ConstantColumn*>(val.get()) == 0)
+      {
+        val.release();  // put back - not ours to delete
         break;
+      }
 
       gwip->rcWorkStack.pop();
       sop.reset(new PredicateOperator(eqop));
-      sop->setOpType(scsp->resultType(), lhs->resultType());
-      cf->pushFilter(new SimpleFilter(sop, scsp->clone(), lhs->clone(), gwip->timeZone));
+      sop->setOpType(scsp->resultType(), val->resultType());
+      cf->pushFilter(new SimpleFilter(sop, scsp->clone(), val->clone(), gwip->timeZone));
     }
 
     if (!gwip->rcWorkStack.empty())
@@ -2254,10 +2269,10 @@ void setError(THD* thd, uint32_t errcode, string errmsg)
   ci->expressionId = 0;
 }
 
-void setError(THD* thd, uint32_t errcode, string errmsg, gp_walk_info& gwi)
+void setError(THD* thd, uint32_t errcode, string errmsg, gp_walk_info& /*gwi*/)
 {
-  // Clean up any allocated objects in the work stacks to prevent memory leaks
-  clearDeleteStacks(gwi);
+  // Note: Work stacks are cleaned up by StackCleanupGuard in the calling function.
+  // The gwi parameter is kept for API compatibility.
   setError(thd, errcode, errmsg);
 }
 
@@ -2269,13 +2284,12 @@ int setErrorAndReturn(gp_walk_info& gwi)
   // processing.
   if (gwi.thd->derived_tables_processing)
   {
-    // Clean up work stacks even for derived table processing to prevent leaks
-    clearDeleteStacks(gwi);
+    // Work stacks are cleaned up by StackCleanupGuard in the caller (processWhere)
     gwi.cs_vtable_is_update_with_derive = true;
     return -1;
   }
 
-  setError(gwi.thd, ER_INTERNAL_ERROR, gwi.parseErrorText, gwi);
+  setError(gwi.thd, ER_INTERNAL_ERROR, gwi.parseErrorText);
   return ER_INTERNAL_ERROR;
 }
 
@@ -2745,49 +2759,6 @@ bool itemDisablesWrapping(Item* item, gp_walk_info& gwi)
   }
   return false;
 }
-ReturnedColumn* wrapIntoAggregate(ReturnedColumn* rc, gp_walk_info& gwi, Item* baseItem)
-{
-  if (!gwi.implicitExplicitGroupBy || gwi.disableWrapping || !gwi.select_lex)
-  {
-    return rc;
-  }
-
-  if (dynamic_cast<AggregateColumn*>(rc) != nullptr || dynamic_cast<ConstantColumn*>(rc) != nullptr)
-  {
-    return rc;
-  }
-
-  if (itemDisablesWrapping(baseItem, gwi))
-  {
-    return rc;
-  }
-
-  cal_connection_info* ci = static_cast<cal_connection_info*>(get_fe_conn_info_ptr());
-
-  AggregateColumn* ac = new AggregateColumn(gwi.sessionid);
-  ac->timeZone(gwi.timeZone);
-  ac->alias(rc->alias());
-  ac->aggOp(AggregateColumn::SELECT_SOME);
-  ac->asc(rc->asc());
-  ac->charsetNumber(rc->charsetNumber());
-  ac->orderPos(rc->orderPos());
-  uint32_t i;
-  for (i = 0; i < gwi.processed.size() && !gwi.processed[i].first->eq(baseItem, false); i++)
-  {
-  }
-  if (i < gwi.processed.size())
-  {
-    ac->expressionId(gwi.processed[i].second);
-  }
-  else
-  {
-    ac->expressionId(ci->expressionId++);
-  }
-
-  ac->aggParms().push_back(SRCP(rc));
-  ac->resultType(rc->resultType());
-  return ac;
-}
 
 ReturnedColumn* buildReturnedColumnNull(gp_walk_info& gwi)
 {
@@ -2822,7 +2793,7 @@ ReturnedColumn* buildReturnedColumnBody(Item* item, gp_walk_info& gwi, bool& non
     {
       Item_field* ifp = (Item_field*)item;
 
-      return wrapIntoAggregate(buildSimpleColumn(ifp, gwi, queryType), gwi, ifp);
+      return buildSimpleColumn(ifp, gwi, queryType);
     }
     case Item::NULL_ITEM: return buildReturnedColumnNull(gwi);
     case Item::CONST_ITEM:
@@ -3798,6 +3769,8 @@ ReturnedColumn* buildFunctionColumnBody(Item_func* ifp, gp_walk_info& gwi, bool&
       CalpontSystemCatalog::ColType ct;
       ct.colDataType = CalpontSystemCatalog::TIME;
       ct.colWidth = 8;
+      if (funcName == "sec_to_time")
+        ct.scale = ifp->decimals;
       fc->resultType(ct);
     }
     if (funcName == "last_day")
@@ -4859,7 +4832,8 @@ ReturnedColumn* buildAggregateColumnBody(Item* item, gp_walk_info& gwi)
         else if (datatypes::hasUnderlyingWideDecimalForSumAndAvg(ct.colDataType))
         {
           uint32_t precision = datatypes::INT128MAXPRECISION;
-          uint32_t scale = ct.scale;
+          uint32_t scale = datatypes::getWideDecimalScaleForSumAvg(ct.colDataType, ct.scale);
+
           ct.colDataType = CalpontSystemCatalog::DECIMAL;
           ct.colWidth = datatypes::MAXDECIMALWIDTH;
           if (isAvg)
@@ -5267,31 +5241,11 @@ void extractColumnStatistics(TABLE_LIST* table_ptr, gp_walk_info& gwi)
       Field* field = table_ptr->table->key_info[j].key_part[0].field;
       if (field->read_stats)
       {
-        auto* histogram = dynamic_cast<Histogram_json_hb*>(field->read_stats->histogram);
-        if (histogram)
-        {
-          SchemaAndTableName tableName = {field->table->s->db.str, field->table->s->table_name.str};
-          auto sc =
-              std::unique_ptr<execplan::SimpleColumn>(buildSimpleColumnFromFieldForStatistics(field, gwi));
-          auto tableStatisticsMapIt = gwi.tableStatisticsMap.find(tableName);
-          if (tableStatisticsMapIt == gwi.tableStatisticsMap.end())
-          {
-            gwi.tableStatisticsMap[tableName][field->field_name.str] = {*sc, {histogram}};
-          }
-          else
-          {
-            auto columnStatisticsMapIt = tableStatisticsMapIt->second.find(field->field_name.str);
-            if (columnStatisticsMapIt == tableStatisticsMapIt->second.end())
-            {
-              tableStatisticsMapIt->second[field->field_name.str] = {*sc, {histogram}};
-            }
-            else
-            {
-              auto columnStatisticsVec = columnStatisticsMapIt->second.second;
-              columnStatisticsVec.push_back(histogram);
-            }
-          }
-        }
+        SchemaAndTableName tableName = {field->table->s->db.str, field->table->s->table_name.str};
+        auto sc =
+            std::unique_ptr<execplan::SimpleColumn>(buildSimpleColumnFromFieldForStatistics(field, gwi));
+        assert(field->field_name.str);
+        gwi.tableStatistics.createOrUpdate(tableName, field->field_name.str, *sc, field->read_stats);
       }
     }
   }
@@ -5335,22 +5289,91 @@ int processFrom(bool& isUnion, SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP&
     {
       // Until we handle recursive cte:
       // Checking here ensures we catch all with clauses in the query.
-      if (table_ptr->is_recursive_with_table())
-      {
-        gwi.fatalParseError = true;
-        gwi.parseErrorText = "Recursive CTE";
-        setError(gwi.thd, ER_CHECK_NOT_IMPLEMENTED, gwi.parseErrorText, gwi);
-        return ER_CHECK_NOT_IMPLEMENTED;
-      }
+      /*
 
+      refer to sql_union.cc, exec_recursive for a sample implementation
+
+      might just work by setting isUnion to true, then calling get select again.
+      need to set relevant meta data.
+
+      needs to write all to the first table, probably can be achieved
+      */
       string viewName = getViewName(table_ptr);
       if (lower_case_table_names)
       {
         boost::algorithm::to_lower(viewName);
       }
+      if (table_ptr->is_recursive_with_table())
+      {
+        if (table_ptr->derived->union_distinct)
+        {
+          gwi.fatalParseError = true;
+          gwi.parseErrorText =
+              "Recursive CTE with UNION DISTINCT is not supported by ColumnStore. Use UNION ALL.";
+          setError(gwi.thd, ER_CHECK_NOT_IMPLEMENTED, gwi.parseErrorText, gwi);
+          return ER_CHECK_NOT_IMPLEMENTED;
+        }
+
+        dynamic_cast<CalpontSelectExecutionPlan*>(csep.get())->containsRecursiveQuery(true);
+        SELECT_LEX* start = table_ptr->derived->first_select();
+        // SELECT_LEX* end = NULL;
+        dynamic_cast<CalpontSelectExecutionPlan*>(csep.get())
+            ->maxRecursiveDepth(gwi.thd->variables.max_recursive_iterations);
+        SCSEP anchor_plan = NULL;
+
+        gwi.isRecursiveWithTable = true;
+#ifdef DEBUG_WALK_COND
+
+        if (gwi.recursiveWithTableName == table_ptr->table_name.str)
+        {
+          cerr << "RECURSIVE TABLE: " << gwi.recursiveWithTableName << endl;
+        }
+
+#endif
+
+        FromSubQuery* fromSub = new FromSubQuery(gwi, start);
+        string alias(table_ptr->alias.str);
+        if (lower_case_table_names)
+        {
+          boost::algorithm::to_lower(alias);
+        }
+        fromSub->alias(alias);
+
+        CalpontSystemCatalog::TableAliasName tn =
+            make_aliasview("", table_ptr->table_name.str, alias, viewName);
+        // @bug 3852. check return execplan
+        anchor_plan = fromSub->transform(isUnion);
+        if (!anchor_plan)
+        {
+          setError(gwi.thd, ER_INTERNAL_ERROR, fromSub->gwip().parseErrorText, gwi);
+          CalpontSystemCatalog::removeCalpontSystemCatalog(gwi.sessionid);
+          return ER_INTERNAL_ERROR;
+        }
+        dynamic_cast<CalpontSelectExecutionPlan*>(anchor_plan.get())->isRecursiveWithTable(true);
+        dynamic_cast<CalpontSelectExecutionPlan*>(anchor_plan.get())
+            ->maxRecursiveDepth(gwi.thd->variables.max_recursive_iterations);
+
+        gwi.derivedTbList.push_back(anchor_plan);
+        gwi.tbList.push_back(tn);
+        CalpontSystemCatalog::TableAliasName tan = make_aliastable("", table_ptr->table_name.str, alias);
+        gwi.tableMap[tan] = make_pair(0, table_ptr);
+        // MCOL-2178 isUnion member only assigned, never used
+        // MIGR::infinidb_vtable.isUnion = true; //by-pass the 2nd pass of rnd_init
+        start = table_ptr->derived->first_select();
+
+        // if (with_element->with_anchor)
+        //   end = with_element->first_recursive;
+
+        if (!anchor_plan)
+        {
+          setError(gwi.thd, ER_INTERNAL_ERROR, "No Anchor Query", gwi);
+          CalpontSystemCatalog::removeCalpontSystemCatalog(gwi.sessionid);
+          return ER_INTERNAL_ERROR;
+        }
+      }
 
       // @todo process from subquery
-      if (table_ptr->derived)
+      else if (table_ptr->derived)
       {
         SELECT_LEX* select_cursor = table_ptr->derived->first_select();
         FromSubQuery* fromSub = new FromSubQuery(gwi, select_cursor);
@@ -5372,6 +5395,11 @@ int processFrom(bool& isUnion, SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP&
           return ER_INTERNAL_ERROR;
         }
 
+        if (plan->containsRecursiveQuery())
+        {
+          csep->containsRecursiveQuery(true);
+        }
+
         gwi.derivedTbList.push_back(plan);
         gwi.tbList.push_back(tn);
         CalpontSystemCatalog::TableAliasName tan = make_aliastable("", alias, alias);
@@ -5385,6 +5413,17 @@ int processFrom(bool& isUnion, SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP&
         view->viewName(tn);
         gwi.viewList.push_back(view);
         view->transform();
+      }
+      else if (table_ptr->table_function)
+      {
+        // MCOL-6300: Table functions (e.g. JSON_TABLE) are virtual tables
+        // that do not exist in any database.  ColumnStore cannot handle
+        // them — neither as a native table nor via CrossEngineStep.
+        // Signal unsupported so the caller can fall back to the server.
+        gwi.fatalParseError = true;
+        gwi.parseErrorText = "Table functions (e.g. JSON_TABLE) are not supported by ColumnStore.";
+        setError(gwi.thd, ER_CHECK_NOT_IMPLEMENTED, gwi.parseErrorText, gwi);
+        return ER_CHECK_NOT_IMPLEMENTED;
       }
       else
       {
@@ -5737,6 +5776,59 @@ int processHaving(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep,
   return 0;
 }
 
+execplan::ReturnedColumn* findMatchingAlias(const Item_field* ifp,
+                                            execplan::CalpontSelectExecutionPlan::ReturnedColumnList& cols)
+{
+  if (!ifp->name.length)
+  {
+    return nullptr;
+  }
+
+  execplan::ReturnedColumn* rc = nullptr;
+  for (uint32_t j = 0; j < cols.size(); j++)
+  {
+    if (strcasecmp(ifp->name.str, cols[j].get()->alias().c_str()) == 0)
+    {
+      ReturnedColumn* matched_col = cols[j].get();
+
+      // If it's an aggregate column, try to unwrap it to get the underlying column
+      AggregateColumn* agg_check = dynamic_cast<AggregateColumn*>(matched_col);
+      if (agg_check)
+      {
+        // Check if the aggregate has parameters and use the first parameter if it's not an aggregate
+        // itself
+        if (!agg_check->aggParms().empty())
+        {
+          ReturnedColumn* inner_col = agg_check->aggParms()[0].get();
+          AggregateColumn* inner_agg = dynamic_cast<AggregateColumn*>(inner_col);
+
+          if (!inner_agg)
+          {
+            // Use the inner non-aggregate column
+            matched_col = inner_col;
+          }
+          else
+          {
+            // It's a nested aggregate, skip it
+            continue;
+          }
+        }
+        else
+        {
+          // Aggregate with no parameters (like COUNT(*)), skip it
+          continue;
+        }
+      }
+
+      rc = matched_col->clone();
+      rc->orderPos(j);
+      break;
+    }
+  }
+
+  return rc;
+}
+
 /*@brief  Process GROUP BY part of the query or sub-query      */
 /***********************************************************
  * DESCRIPTION:
@@ -5770,6 +5862,14 @@ int processGroupBy(SELECT_LEX& select_lex, gp_walk_info& gwi, const bool withRol
 
   gwi.hasWindowFunc = hasWindowFunc;
   groupcol = static_cast<ORDER*>(select_lex.group_list.first);
+
+  if (gwi.isRecursiveWithTable && groupcol)
+  {
+    gwi.fatalParseError = true;
+    gwi.parseErrorText = IDBErrorInfo::instance()->errorMsg(ERR_NON_SUPPORT_GROUP_BY, "GROUP BY clause");
+    setError(gwi.thd, ER_CHECK_NOT_IMPLEMENTED, gwi.parseErrorText, gwi);
+    return ER_CHECK_NOT_IMPLEMENTED;
+  }
 
   gwi.disableWrapping = true;
   for (; groupcol; groupcol = groupcol->next)
@@ -5868,8 +5968,11 @@ int processGroupBy(SELECT_LEX& select_lex, gp_walk_info& gwi, const bool withRol
 
       if (sc)
       {
+        // buildSimpleColumn succeeded - we have a valid table column reference
+        // This table column takes precedence over any SELECT aliases (SQL standard behavior)
+        // Just check if it's in the SELECT list to set orderPos (optional optimization)
         bool found = false;
-        for (uint32_t j = 0; j < gwi.returnedCols.size(); j++)
+        for (uint32_t j = 0; !found && j < gwi.returnedCols.size(); j++)
         {
           if (sc->sameColumn(gwi.returnedCols[j].get()))
           {
@@ -5878,29 +5981,24 @@ int processGroupBy(SELECT_LEX& select_lex, gp_walk_info& gwi, const bool withRol
             break;
           }
         }
-        for (uint32_t j = 0; !found && j < gwi.returnedCols.size(); j++)
+        // Note: We do NOT fall back to alias matching here.
+        // The SimpleColumn from buildSimpleColumn is the correct table column to use.
+      }
+      else if (rc)
+      {
+        // rc is not a SimpleColumn (e.g., could be an aggregate or other type)
+        // Try to match by alias name
+        if (auto* nrc = findMatchingAlias(ifp, gwi.returnedCols); nrc != nullptr)
         {
-          if (strcasecmp(sc->alias().c_str(), gwi.returnedCols[j]->alias().c_str()) == 0)
-          {
-            delete rc;
-            rc = gwi.returnedCols[j].get()->clone();
-            rc->orderPos(j);
-            break;
-          }
+          delete rc;
+          rc = nrc;
         }
       }
       else
       {
-        for (uint32_t j = 0; j < gwi.returnedCols.size(); j++)
-        {
-          if (ifp->name.length && string(ifp->name.str) == gwi.returnedCols[j].get()->alias())
-          {
-            delete rc;
-            rc = gwi.returnedCols[j].get()->clone();
-            rc->orderPos(j);
-            break;
-          }
-        }
+        // buildSimpleColumn() returned NULL - this might be due to ambiguity
+        // or column not found. Try to find a matching alias in the SELECT list.
+        rc = findMatchingAlias(ifp, gwi.returnedCols);
       }
 
       if (!rc)
@@ -6055,22 +6153,28 @@ int processWhere(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep, const s
   // Flag to indicate if this is a prepared statement
   bool isPS = gwi.thd->stmt_arena && gwi.thd->stmt_arena->is_stmt_execute();
 
-  if (join != 0 && !isPS)
+  // MCOL-6311: For UPDATE/DELETE at the outer query level (not inside a subquery),
+  // use the isUpdateDelete path (condStack / select_lex.where) instead of join->conds.
+  // After MDEV-25008, the server creates a JOIN for UPDATE/DELETE's select_lex during
+  // prepare phase, making join non-NULL. However, join->conds may have been transformed
+  // by the server's optimizer in ways that Columnstore cannot handle for DML.
+  // Subqueries within UPDATE/DELETE should still use join->conds normally.
+  if (!gwi.subQuery && ha_mcs_common::isUpdateOrDeleteStatement(gwi.thd->lex->sql_command))
+  {
+    isUpdateDelete = true;
+  }
+  else if (join != 0 && !isPS)
     icp = join->conds;
   else if (isPS && select_lex.prep_where)
     icp = select_lex.prep_where;
 
   // if icp is null, try to find the where clause other where
-  if (!join && gwi.thd->lex->derived_tables)
+  if (!icp && !isUpdateDelete && !join && gwi.thd->lex->derived_tables)
   {
     if (select_lex.prep_where)
       icp = select_lex.prep_where;
     else if (select_lex.where)
       icp = select_lex.where;
-  }
-  else if (!join && ha_mcs_common::isUpdateOrDeleteStatement(gwi.thd->lex->sql_command))
-  {
-    isUpdateDelete = true;
   }
 
   if (icp)
@@ -6292,12 +6396,9 @@ int processWhere(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep, const s
     outerJoinStack.push(ptp);
   }
 
-  config::Config* cf = config::Config::makeConfig();
-  string rewriteEnabled = cf->getConfig("Rewrites", "CommonLeafConjunctionsToTop");
-  if (filters && rewriteEnabled != "OFF")
-  {
-    filters = extractCommonLeafConjunctionsToRoot(filters);
-  }
+  // NOTE: lifting common leaf conjunctions to the top of the WHERE tree
+  // is now performed by the RBO rule "common_leaf_conjunctions_to_top"
+  // (see dbcon/rbo/rbo_common_leaf_conjunctions_to_top.{h,cpp}).
 
   uint64_t limit = get_max_allowed_in_values(gwi.thd);
 
@@ -6332,25 +6433,6 @@ int processWhere(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep, const s
   if (filters)
   {
     csep->filters(filters);
-  }
-
-  if (!gwi.rcWorkStack.empty())
-  {
-    while (!gwi.rcWorkStack.empty())
-    {
-      ReturnedColumn* t = gwi.rcWorkStack.top();
-      delete t;
-      gwi.rcWorkStack.pop();
-    }
-  }
-  if (!gwi.ptWorkStack.empty())
-  {
-    while (!gwi.ptWorkStack.empty())
-    {
-      ParseTree* t = gwi.ptWorkStack.top();
-      delete t;
-      gwi.ptWorkStack.pop();
-    }
   }
 
   return 0;
@@ -6596,7 +6678,7 @@ int processSelect(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep, vector
           }
 
           // We need to look into GROUP BY columns to decide if we need to wrap a column.
-          ReturnedColumn* rc = wrapIntoAggregate(sc, gwi, baseItem);
+          ReturnedColumn* rc = sc;
 
           SRCP sprc(rc);
           pushReturnedCol(gwi, baseItem, sprc);
@@ -6956,6 +7038,7 @@ int processSelect(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep, vector
     for (uint32_t i = 0; i < gwi.returnedCols.size(); i++)
     {
       vector<CalpontSystemCatalog::ColType> coltypes;
+      coltypes.reserve(csep->unionVec().size());
 
       for (uint32_t j = 0; j < csep->unionVec().size(); j++)
       {
@@ -7028,8 +7111,6 @@ int processOrderByCol(const ORDER* ordercol, gp_walk_info& gwi, IDBQueryType que
     else
     {
       rc = buildReturnedColumn(ord_item, gwi, gwi.fatalParseError, false, queryType);
-
-      rc = wrapIntoAggregate(rc, gwi, ord_item);
     }
     // @bug5501 try item_ptr if item can not be fixed. For some
     // weird dml statement state, item can not be fixed but the
@@ -7075,9 +7156,16 @@ int processOrderBy(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep,
 {
   SQL_I_List<ORDER> order_list = select_lex.order_list;
   ORDER* ordercol = static_cast<ORDER*>(order_list.first);
-
   // check if window functions are in order by. InfiniDB process order by list if
   // window functions are involved, either in order by or projection.
+  if (gwi.isRecursiveWithTable && ordercol)
+  {
+    gwi.fatalParseError = true;
+    gwi.parseErrorText = IDBErrorInfo::instance()->errorMsg(ERR_NON_SUPPORT_ORDER_BY, "WITH RECURSIVE");
+    setError(gwi.thd, ER_CHECK_NOT_IMPLEMENTED, gwi.parseErrorText, gwi);
+    return ER_CHECK_NOT_IMPLEMENTED;
+  }
+
   for (; ordercol; ordercol = ordercol->next)
   {
     if ((*(ordercol->item))->type() == Item::WINDOW_FUNC_ITEM)
@@ -7236,6 +7324,9 @@ int processOrderBy(SELECT_LEX& select_lex, gp_walk_info& gwi, SCSEP& csep,
 int getSelectPlan(gp_walk_info& gwi, SELECT_LEX& select_lex, SCSEP& csep, bool isUnion,
                   bool isSelectHandlerTop, bool isSelectLexUnit, const std::vector<COND*>& condStack)
 {
+  // RAII: automatically clean up work stacks on any return path
+  StackCleanupGuard stackGuard(gwi);
+
 #ifdef DEBUG_WALK_COND
   cerr << "getSelectPlan()" << endl;
 #endif
@@ -7325,7 +7416,7 @@ int getSelectPlan(gp_walk_info& gwi, SELECT_LEX& select_lex, SCSEP& csep, bool i
     funcFieldVec[i]->print(&str, QT_ORDINARY);
     sc->alias(string(str.c_ptr()));
     sc->tableAlias(sc->tableAlias());
-    SRCP srcp(wrapIntoAggregate(sc, gwi, funcFieldVec[i]));
+    SRCP srcp(sc);
     uint32_t j = 0;
 
     for (; j < gwi.returnedCols.size(); j++)
@@ -7657,12 +7748,31 @@ int cs_get_select_plan(ha_columnstore_select_handler* handler, THD* thd, SCSEP& 
     // Store optimized plan and applied rules
     store_query_plan(csep, PlanType::Optimized);
     store_applied_rules(ctx.serializeAppliedRules());
+    if (csep->traceOn())
+    {
+      cerr << "csepWasOptimized=" << csepWasOptimized << " appliedRules=" << ctx.serializeAppliedRules()
+           << endl;
+    }
     if (csep->traceOn() && csepWasOptimized)
     {
       cerr << "---------------- cs_get_select_plan optimized EXECUTION PLAN ----------------" << endl;
       cerr << *csep << endl;
       cerr << "-------------- EXECUTION PLAN END --------------\n" << endl;
     }
+  }
+
+  // MCOL-4250: if the RBO rule `decorrelate_outer_join_sub` could not rewrite
+  // a subquery inside an OUTER JOIN ON clause (either because the pattern is
+  // outside the rule's supported subset, or because the rule was disabled via
+  // config), the executor still cannot handle it — emit the same IDB-1015
+  // error that used to be raised eagerly in buildJoin() so visible behaviour
+  // is preserved for every unsupported shape (scalar, IN, EXISTS, ...).
+  if (optimizer::outerJoinOnContainsSubselect(*csep))
+  {
+    gwi.fatalParseError = true;
+    gwi.parseErrorText = IDBErrorInfo::instance()->errorMsg(ERR_OUTER_JOIN_SUBSELECT);
+    setError(thd, ER_INTERNAL_ERROR, gwi.parseErrorText);
+    return ER_INTERNAL_ERROR;
   }
 
   return 0;

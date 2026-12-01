@@ -154,6 +154,7 @@ struct CPMaxMin
     int64_t min_;
   };
   bool isBinaryColumn;  // XXX: these two fields should be replaced with type handler pointer.
+  CPMaxMin() : max(0), min(0), seqNum(0), max_(0), min_(0), isBinaryColumn(false) {}
 };
 typedef std::tr1::unordered_map<LBID_t, CPMaxMin> CPMaxMinMap_t;
 
@@ -201,6 +202,7 @@ struct CPMaxMinMerge
     int128_t bigMin;
     int64_t min_;
   };
+  CPMaxMinMerge() : max(0), min(0), seqNum(0), type(execplan::CalpontSystemCatalog::UNDEFINED), colWidth(0), newExtent(false), max_(0), min_(0) {}
 };
 typedef std::tr1::unordered_map<LBID_t, CPMaxMinMerge> CPMaxMinMergeMap_t;
 
@@ -394,28 +396,6 @@ typedef std::vector<EmDbRootHWMInfo> EmDbRootHWMInfo_v;
 
 /// A container for VBRanges
 typedef std::vector<VBRange> VBRange_v;
-
-/* Definitions to support 'undo' operations */
-
-#define ID_MAXSIZE 200
-
-/** @brief ImageDeltas describe how an image in memory changed.
- *
- * ImageDelta objects contain the data that occupied the space at 'start'
- * before the last write operation was performed.  To reverse the change,
- * memcpy(ImageDelta.start, ImageDelta.data, ImageDelta.size).  The
- * shared memory segments should not be unlinked or unlocked since the
- * write operation.
- *
- * Right now it is used specifically to record how BRM data is modified.
- * Usage can be generalized.
- */
-struct ImageDelta
-{
-  void* start;
-  int size;
-  char data[ID_MAXSIZE];  /// Has to be as large as the largest change
-};
 
 // SubSystemLogId enumeration values should be in sync with SubsystemID[]
 // that is defined in messagelog.cpp

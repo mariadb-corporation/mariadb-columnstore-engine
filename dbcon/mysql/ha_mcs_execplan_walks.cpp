@@ -70,31 +70,6 @@ class RecursionCounter
   cal_impl_if::gp_walk_info* fgwip;
 };
 
-// RAII guard to automatically clean up work stacks on error.
-// If a fatal parse error occurs, this ensures allocated objects
-// are deleted when the guard goes out of scope, preventing memory leaks.
-class CleanupGuard
-{
- private:
-  CleanupGuard() = delete;
-  CleanupGuard(const CleanupGuard&) = delete;
-  CleanupGuard& operator=(const CleanupGuard&) = delete;
-
- public:
-  explicit CleanupGuard(cal_impl_if::gp_walk_info* gwip) : fgwip(gwip)
-  {
-  }
-  ~CleanupGuard()
-  {
-    if (fgwip->fatalParseError)
-    {
-      clearDeleteStacks(*fgwip);
-    }
-  }
-
-  cal_impl_if::gp_walk_info* fgwip;
-};
-
 bool isSecondArgumentConstItem(Item_func* ifp)
 {
   return (ifp->argument_count() == 2 && ifp->arguments()[1]->type() == Item::CONST_ITEM);
@@ -113,9 +88,6 @@ void gp_walk(const Item* item, void* arg)
 {
   cal_impl_if::gp_walk_info* gwip = static_cast<cal_impl_if::gp_walk_info*>(arg);
   idbassert(gwip);
-
-  // RAII guard: automatically cleans up work stacks on error when guard goes out of scope
-  CleanupGuard cleanup(gwip);
 
   // Bailout...
   if (gwip->fatalParseError)
@@ -152,9 +124,11 @@ void gp_walk(const Item* item, void* arg)
         if (!scp)
           break;
 
+        execplan::ReturnedColumn* rc = scp->clone();
+
         std::string aliasTableName(scp->tableAlias());
         scp->tableAlias(aliasTableName);
-        gwip->rcWorkStack.push(scp->clone());
+        gwip->rcWorkStack.push(rc);
         boost::shared_ptr<execplan::SimpleColumn> scsp(scp);
         gwip->scsp = scsp;
 
@@ -280,7 +254,7 @@ void gp_walk(const Item* item, void* arg)
       Item* ncitem = const_cast<Item*>(item);
       Item_func* ifp = static_cast<Item_func*>(ncitem);
       std::string funcName = ifp->func_name();
-      
+
       if (!gwip->condPush)
       {
         if (!ifp->fixed())

@@ -41,12 +41,21 @@ fi
 
 select_pkg_format ${RESULT}
 
+# Detect MTR path - try mariadb path first (11.4+), fallback to mysql path
 if [[ "$PKG_FORMAT" == "rpm" ]]; then
     SYSTEMD_PATH="/usr/lib/systemd/systemd"
-    MTR_PATH="/usr/share/mysql-test"
+    if execInnerDocker "${CONTAINER_NAME}" "test -d /usr/share/mariadb-test" 2>/dev/null; then
+        MTR_PATH="/usr/share/mariadb-test"
+    else
+        MTR_PATH="/usr/share/mysql-test"
+    fi
 else
     SYSTEMD_PATH="systemd"
-    MTR_PATH="/usr/share/mysql/mysql-test"
+    if execInnerDocker "${CONTAINER_NAME}" "test -d /usr/share/mariadb/mariadb-test" 2>/dev/null; then
+        MTR_PATH="/usr/share/mariadb/mariadb-test"
+    else
+        MTR_PATH="/usr/share/mysql/mysql-test"
+    fi
 fi
 
 echo "Reporting test stage: ${STAGE} executed in ${CONTAINER_NAME} container"
@@ -64,6 +73,8 @@ if [[ "${CONTAINER_NAME}" == *smoke* ]] || [[ "${CONTAINER_NAME}" == *mtr* ]] ||
     if [[ "${CONTAINER_NAME}" == *mtr* ]]; then
         echo
         docker cp "${CONTAINER_NAME}:${MTR_PATH}/var/log" "/drone/src/${RESULT}/mtr-logs" || echo "missing ${MTR_PATH}/var/log"
+        docker cp "${CONTAINER_NAME}:/var/log/syslog" "/drone/src/${RESULT}/mtr-logs" || echo "missing syslog"
+        docker cp "${CONTAINER_NAME}:/var/log/messages" "/drone/src/${RESULT}/mtr-logs" || echo "missing messages"
     fi
 
     if [[ "${CONTAINER_NAME}" == *cmapi* ]]; then
@@ -84,9 +95,12 @@ elif [[ "${CONTAINER_NAME}" == *regression* ]]; then
     echo
     docker cp "${CONTAINER_NAME}:/mariadb-columnstore-regression-test/mysql/queries/nightly/alltest/reg-logs/" "/drone/src/${RESULT}/" || echo "missing regression logs"
     docker cp "${CONTAINER_NAME}:/mariadb-columnstore-regression-test/mysql/queries/nightly/alltest/testErrorLogs.tgz" "/drone/src/${RESULT}/" || echo "missing testErrorLogs.tgz"
-
+    
+    # Copy memory-monitor logs into alltest for archive
+    execInnerDocker "$CONTAINER_NAME" 'cp /regression-results/memory-monitor-* /mariadb-columnstore-regression-test/mysql/queries/nightly/alltest/ 2>/dev/null' || echo "no memory-monitor logs"
+    
     execInnerDocker "$CONTAINER_NAME" 'tar czf regressionQueries.tgz /mariadb-columnstore-regression-test/mysql/queries/'
-    execInnerDocker "$CONTAINER_NAME" 'cd /mariadb-columnstore-regression-test/mysql/queries/nightly/alltest && tar czf testErrorLogs2.tgz *.log /var/log/mariadb/columnstore' || echo "failed to grab regression results"
+    execInnerDocker "$CONTAINER_NAME" 'cd /mariadb-columnstore-regression-test/mysql/queries/nightly/alltest && tar czf testErrorLogs2.tgz *.log memory-monitor-* /var/log/mariadb/columnstore 2>/dev/null' || echo "failed to grab regression results"
     docker cp "${CONTAINER_NAME}:/mariadb-columnstore-regression-test/mysql/queries/nightly/alltest/testErrorLogs2.tgz" "/drone/src/${RESULT}/" || echo "missing testErrorLogs2.tgz"
     docker cp "${CONTAINER_NAME}:regressionQueries.tgz" "/drone/src/${RESULT}/" || echo "missing regressionQueries.tgz"
 
@@ -98,6 +112,11 @@ fi
 execInnerDocker "$CONTAINER_NAME" "/logs.sh ${STAGE}"
 execInnerDocker "$CONTAINER_NAME" "/core_dump_check.sh core /core/ ${STAGE}"
 
+# Check for sanitizer reports
+if ! execInnerDocker "$CONTAINER_NAME" "/check_sanitizer_reports.sh core ${STAGE}"; then
+    SANITIZER_FAILED=1
+fi
+
 docker cp "${CONTAINER_NAME}:/core/" "/drone/src/${RESULT}/"
 docker cp "${CONTAINER_NAME}:/unit_logs/" "/drone/src/${RESULT}/"
 
@@ -105,4 +124,9 @@ execInnerDocker "$CONTAINER_NAME" "/core_dump_drop.sh core"
 echo "Saved artifacts:"
 ls -R "/drone/src/${RESULT}/"
 echo "Done reporting ${STAGE}"
+
+# Exit with error if sanitizer issues found
+if [[ "${SANITIZER_FAILED:-0}" -eq 1 ]]; then
+    exit 1
+fi
 

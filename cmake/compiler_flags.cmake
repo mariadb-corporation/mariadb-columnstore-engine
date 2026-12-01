@@ -32,10 +32,22 @@ endif()
 unset(CMAKE_CXX_STANDARD)
 # } end C++ standard
 
-# Hacks to keep alive with MariaDB server {
-string(REPLACE -D_GLIBCXX_DEBUG "" CMAKE_CXX_FLAGS_DEBUG ${CMAKE_CXX_FLAGS_DEBUG})
-string(REPLACE -D_GLIBCXX_ASSERTIONS "" CMAKE_CXX_FLAGS_DEBUG ${CMAKE_CXX_FLAGS_DEBUG})
+
+# Keep _GLIBCXX_DEBUG / _GLIBCXX_ASSERTIONS in sync with the MariaDB server
+# build.  These flags change the ABI of libstdc++ containers (std::vector,
+# std::string, std::set, ...), so stripping them here would make Columnstore
+# silently mis-read server-owned containers such as Histogram_json_hb::buckets
+# in debug builds.  The bundled Boost is rebuilt with matching flags (see
+# cmake/boost.cmake). To Save this flags from server now we need new hack
+
+# Hacks to keep alive with MariaDB server, they add U_GLIBCXX_DEBUG on parent CMakeLists.txt
+# We remove it.
+#{
+string(REPLACE -U_GLIBCXX_DEBUG "" CMAKE_CXX_FLAGS_DEBUG ${CMAKE_CXX_FLAGS_DEBUG})
+string(REPLACE -U_GLIBCXX_ASSERTIONS "" CMAKE_CXX_FLAGS_DEBUG ${CMAKE_CXX_FLAGS_DEBUG})
 # } end hacks
+
+
 
 if(WITH_COLUMNSTORE_ASAN)
     set(WERROR_FLAG)
@@ -94,6 +106,14 @@ set(GNU_FLAGS # suppressed warnings
 # Sanitizers {
 set(ASAN_FLAGS -U_FORTIFY_SOURCE -fsanitize=address -fsanitize-address-use-after-scope -fPIC)
 # } end Sanitizers
+
+# Check if built with enterprise configuration
+if(MYSQL_SERVER_SUFFIX STREQUAL "-enterprise")
+    message(STATUS "ColumnStore: Compiling with ENTERPRISE features enabled")
+    my_check_and_set_compiler_flag("-DCOLUMNSTORE_COMPILED_WITH_ENTERPRISE")
+else()
+    message(STATUS "ColumnStore: Compiling with COMMUNITY features")
+endif()
 
 # configured by cmake/configureEngine.cmake {
 if(MASK_LONGDOUBLE)

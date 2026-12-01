@@ -28,6 +28,7 @@
 
 #include <vector>
 #include <iostream>
+#include <atomic>
 #include <boost/thread.hpp>
 #include <boost/thread/condition.hpp>
 #include <stdexcept>
@@ -82,7 +83,7 @@ class FIFO : public DataListImpl<std::vector<element_t>, element_t>
   }
 
   inline void dropToken() {};
-  inline void dropToken(uint32_t){};
+  inline void dropToken(uint32_t) {};
 
   // Counters that reflect how many many times this FIFO blocked on reads/writes
   uint64_t blockedWriteCount() const;
@@ -157,7 +158,7 @@ class FIFO : public DataListImpl<std::vector<element_t>, element_t>
   uint64_t fTotSize;
   bool fInOrder;
   uint64_t fConsumerFinishedCount;
-  volatile bool fConsumptionStarted;
+  std::atomic<bool> fConsumptionStarted;
   uint32_t fElementMode;
   uint64_t fNumFiles;
   uint64_t fNumBytes;

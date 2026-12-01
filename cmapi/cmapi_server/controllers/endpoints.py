@@ -1,49 +1,85 @@
-import logging
+import furl
 import hashlib
+import logging
+import os
+import shlex
 import socket
 import subprocess
+import tempfile
+import threading
 import time
+import uuid
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+from subprocess import CalledProcessError, PIPE, Popen, run
+from typing import Optional
 
 import cherrypy
-import pyotp
 import requests
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
 from mcs_node_control.models.dbrm import set_cluster_mode
 from mcs_node_control.models.node_config import NodeConfig
 from mcs_node_control.models.node_status import NodeStatus
-from pydantic import ValidationError
-
 from cmapi_server.constants import (
-    CMAPI_PACKAGE_NAME, CMAPI_PORT, DEFAULT_MCS_CONF_PATH,
-    DEFAULT_SM_CONF_PATH, EM_PATH_SUFFIX, MCS_BRM_CURRENT_PATH, MCS_EM_PATH,
-    MDB_CS_PACKAGE_NAME, MDB_SERVER_PACKAGE_NAME, REQUEST_TIMEOUT,
-    S3_BRM_CURRENT_PATH, SECRET_KEY,
+    ALL_MCS_PROGS,
+    CMAPI_PACKAGE_NAME,
+    CMAPI_PORT,
+    CMAPI_PYTHON_BIN,
+    CMAPI_PYTHON_DEPS_PATH,
+    CMAPI_PYTHON_BINARY_DEPS_PATH,
+    DEFAULT_MCS_CONF_PATH,
+    DMLPROC_SHUTDOWN_TIMEOUT,
+    EM_PATH_SUFFIX,
+    MCS_BRM_CURRENT_PATH,
+    MCS_EM_PATH,
+    MDB_CS_PACKAGE_NAME,
+    MDB_SERVER_PACKAGE_NAME,
+    REQUEST_TIMEOUT,
+    S3_BRM_CURRENT_PATH,
+    SECRET_KEY,
+    UPGRADE_DIR,
+    UPGRADE_AGENT_MODULE,
+    PkgType,
+    get_pkg_type,
 )
 from cmapi_server.controllers.api_clients import NodeControllerClient
+from cmapi_server import helpers
 from cmapi_server.controllers.error import APIError
 from cmapi_server.exceptions import CMAPIBasicError, cmapi_error_to_422
+from cmapi_server.exceptions import validate_or_422, exc_to_422
 from cmapi_server.controllers.request_models import (
     ConfigPutRequestRootModel, StatefulConfigPutRequestModel,
 )
 from cmapi_server.handlers.cej import CEJError, CEJPasswordHandler
 from cmapi_server.handlers.cluster import ClusterHandler
 from cmapi_server.helpers import (
-    cmapi_config_check, dequote, get_active_nodes, get_config_parser,
-    get_current_key, get_dbroots, in_maintenance_state,
-    save_cmapi_conf_file, system_ready,
+    cmapi_config_check,
+    dequote,
+    get_active_nodes,
+    get_config_parser,
+    get_current_key, 
+    get_dbroots, 
+    in_maintenance_state,
+    save_cmapi_conf_file,
+    system_ready,
 )
+from cmapi_server.invariant_checks import run_invariant_checks
 from cmapi_server.logging_management import change_loggers_level
 from cmapi_server.managers.application import (
     AppManager, AppStatefulConfig, StatefulConfigModel
 )
-from cmapi_server.managers.upgrade.packages import PackagesManager
-from cmapi_server.managers.upgrade.repo import MariaDBESRepoManager
 from cmapi_server.managers.backup_restore import PreUpgradeBackupRestoreManager
 from cmapi_server.managers.process import MCSProcessManager, MDBProcessManager
 from cmapi_server.managers.transaction import TransactionManager
+from cmapi_server.managers.upgrade.packages import PackagesManager
+from cmapi_server.managers.upgrade.repo import MariaDBESRepoManager
 from cmapi_server.node_manipulation import is_master, switch_node_maintenance
+from cmapi_server.process_dispatchers.base import BaseDispatcher
+from cmapi_server.process_dispatchers.container import ContainerDispatcher
+from cmapi_server.process_dispatchers.systemd import SystemdDispatcher
+
 
 # Bug in pylint https://github.com/PyCQA/pylint/issues/4584
 requests.packages.urllib3.disable_warnings()  # pylint: disable=no-member
@@ -256,6 +292,7 @@ class StatusController:
             'dbroots': sorted(get_dbroots(node_fqdn)),
             'module_id': int(node_status.get_module_id()),
             'services': MCSProcessManager.get_running_mcs_procs(),
+            'mariadbd_running': ContainerDispatcher.is_service_running('mariadbd'),
         }
 
         module_logger.debug(f'{func_name} returns {str(status_response)}')
@@ -431,6 +468,13 @@ class ConfigController:
             request_manager_address = socket.gethostbyname(
                 socket.gethostname()
             )
+
+        # Enforce that only the transaction owner can apply config
+        if request_manager_address != txn_manager_address:
+            raise_422_error(
+                module_logger, func_name,
+                'PUT /config is allowed only for the operation owner.'
+            )
         request_response = {'timestamp': str(datetime.now())}
 
         if secrets:
@@ -441,98 +485,130 @@ class ConfigController:
         if is_test:
             return request_response
         if xml_config is not None:
-            node_config.apply_config(
-                config_filename=mcs_config_filename,
-                xml_string=xml_config,
-                sm_config_filename=sm_config_filename,
-                sm_config_string=sm_config
-            )
-            # TODO: change stop/start to restart option.
-            try:
-                MCSProcessManager.stop_node(
-                    is_primary=node_config.is_primary_node(),
-                    use_sudo=use_sudo,
-                    timeout=request_timeout,
-                )
-            except CMAPIBasicError as err:
+            # Acquire a per-node, per-transaction config lock to serialize
+            # heavy config application on this node.
+            locks = app.config['txn'].setdefault('locks', {})
+            config_lock = locks.get('config_lock')
+            if config_lock is None:
+                config_lock = threading.Lock()
+                locks['config_lock'] = config_lock
+
+            module_logger.debug('Acquiring config lock for put_config.')
+            acquired = config_lock.acquire(blocking=False)
+            if not acquired:
+                module_logger.info('Config apply rejected: another config apply is in progress.')
                 raise_422_error(
-                    module_logger, func_name,
-                    f'Error while stopping node. Details: {err.message}.',
-                    exc_info=False
+                    module_logger, func_name, 'Config apply already in progress on this node.'
+                )
+            app.config['txn']['config_in_progress'] = True
+            try:
+                node_config.apply_config(
+                    config_filename=mcs_config_filename,
+                    xml_string=xml_config,
+                    sm_config_filename=sm_config_filename,
+                    sm_config_string=sm_config
                 )
 
-            # if not in the list of active nodes,
-            # then do not start the services
-            new_root = node_config.get_current_config_root(
-                mcs_config_filename
-            )
-            if in_maintenance_state():
-                module_logger.info(
-                    'Maintenance state is active in new config. '
-                    'MCS processes should not be started.'
-                )
-                cherrypy.engine.publish('failover', False)
-                # skip all other operations below
-                return request_response
-            else:
-                cherrypy.engine.publish('failover', True)
-            if node_config.in_active_nodes(new_root):
+                diag, warn_only = run_invariant_checks()
+                if diag and not warn_only:
+                    raise_422_error(
+                        module_logger, func_name,
+                        f'Invariant checks failed. Details:\n{diag.strip() if diag else ""}',
+                        exc_info=False
+                    )
+
+                # TODO: change stop/start to restart option.
                 try:
-                    MCSProcessManager.start_node(
+                    MCSProcessManager.stop_node(
                         is_primary=node_config.is_primary_node(),
                         use_sudo=use_sudo,
-                        is_read_replica=node_config.am_i_read_replica(),
+                        timeout=request_timeout,
                     )
                 except CMAPIBasicError as err:
                     raise_422_error(
                         module_logger, func_name,
-                        (
-                            'Error while starting node. '
-                            f'Details: {err.message}'
-                        ),
+                        f'Error while stopping node. Details: {err.message}.',
                         exc_info=False
                     )
-            else:
-                module_logger.info(
-                    'This node is not in the current ActiveNodes section. '
-                    'Not starting Columnstore processes.'
-                )
 
-            attempts = 0
-            # TODO: FIX IT. If got (False, False) result, for eg in case
-            #       when special CEJ user is not set, this check loop
-            #       is useless and does nothing.
-            try:
-                ready, retry = system_ready(mcs_config_filename)
-            except CEJError as cej_error:
-                raise_422_error(
-                    module_logger, func_name, cej_error.message
+                # if not in the list of active nodes,
+                # then do not start the services
+                new_root = node_config.get_current_config_root(
+                    mcs_config_filename
                 )
-
-            while not ready:
-                if retry:
-                    attempts +=1
-                    if attempts >= 10:
-                        module_logger.debug(
-                            'Timed out waiting for this node to become ready.'
-                        )
-                        break
-                    time.sleep(1)
+                if in_maintenance_state():
+                    module_logger.info(
+                        'Maintenance state is active in new config. '
+                        'MCS processes should not be started.'
+                    )
+                    cherrypy.engine.publish('failover', False)
+                    # skip all other operations below
+                    return request_response
                 else:
-                    break
+                    cherrypy.engine.publish('failover', True)
+                if node_config.in_active_nodes(new_root):
+                    try:
+                        MCSProcessManager.start_node(
+                            is_primary=node_config.is_primary_node(),
+                            use_sudo=use_sudo,
+                            is_read_replica=node_config.am_i_read_replica(),
+                        )
+                    except CMAPIBasicError as err:
+                        raise_422_error(
+                            module_logger, func_name,
+                            (
+                                'Error while starting node. '
+                                f'Details: {err.message}'
+                            ),
+                            exc_info=False
+                        )
+                else:
+                    module_logger.info(
+                        'This node is not in the current ActiveNodes section. '
+                        'Not starting Columnstore processes.'
+                    )
+
+                attempts = 0
+                # TODO: FIX IT. If got (False, False) result, for eg in case
+                #       when special CEJ user is not set, this check loop
+                #       is useless and does nothing.
                 try:
                     ready, retry = system_ready(mcs_config_filename)
                 except CEJError as cej_error:
                     raise_422_error(
                         module_logger, func_name, cej_error.message
                     )
-            else:
-                module_logger.debug(f'Node is ready to accept queries.')
 
-            app.config['txn']['config_changed'] = True
+                while not ready:
+                    if retry:
+                        attempts +=1
+                        if attempts >= 10:
+                            module_logger.debug(
+                                'Timed out waiting for this node to become ready.'
+                            )
+                            break
+                        time.sleep(1)
+                    else:
+                        break
+                    try:
+                        ready, retry = system_ready(mcs_config_filename)
+                    except CEJError as cej_error:
+                        raise_422_error(
+                            module_logger, func_name, cej_error.message
+                        )
+                else:
+                    module_logger.debug(f'Node is ready to accept queries.')
 
-            # We might want to raise error
-            return request_response
+                app.config['txn']['config_changed'] = True
+
+                # We might want to raise error
+                return request_response
+            finally:
+                app.config['txn']['config_in_progress'] = False
+                try:
+                    config_lock.release()
+                except RuntimeError:
+                    pass
 
         # Unexpected exit
         raise_422_error(module_logger, func_name, 'Unknown error.')
@@ -574,6 +650,9 @@ IP address.")
                 'timeout': int(datetime.now().timestamp()) + txn_timeout,
                 'manager_address': txn_manager_address,
                 'config_changed': False,
+                # serialization helpers
+                'locks': {},
+                'config_in_progress': False,
             },
         })
 
@@ -614,6 +693,12 @@ class CommitController:
         request_manager_address = dequote(request_manager_address).lower()
         if request_manager_address in ['127.0.0.1', 'localhost', '::1']:
             request_manager_address = socket.gethostbyname(socket.gethostname())
+        # enforce only operation owner can commit
+        if request_manager_address != txn_manager_address:
+            raise_422_error(
+                module_logger, func_name,
+                'PUT /commit is allowed only for the operation owner.'
+            )
         # txn is active
         app.config['txn']['id'] = 0
         app.config['txn']['timeout'] = 0
@@ -652,6 +737,13 @@ class RollbackController:
         request_manager_address = dequote(request_manager_address).lower()
         if request_manager_address in ['127.0.0.1', 'localhost', '::1']:
             request_manager_address = socket.gethostbyname(socket.gethostname())
+
+        # enforce only operation owner can rollback
+        if request_manager_address != txn_manager_address:
+            raise_422_error(
+                module_logger, 'put_rollback',
+                'PUT /rollback is allowed only for the operation owner.'
+            )
 
         #TODO: add restart processes flag?
         # txn is active
@@ -715,7 +807,7 @@ class ShutdownController:
         req = cherrypy.request
         use_sudo = get_use_sudo(req.app.config)
         request_body = cherrypy.request.json
-        timeout = request_body.get('timeout', 0)
+        timeout = request_body.get('timeout', DMLPROC_SHUTDOWN_TIMEOUT)
         node_config = NodeConfig()
         try:
             MCSProcessManager.stop_node(
@@ -884,7 +976,7 @@ class ClusterController:
 
         request = cherrypy.request
         request_body = request.json
-        timeout = request_body.get('timeout', None)
+        timeout = request_body.get('timeout', DMLPROC_SHUTDOWN_TIMEOUT)
         force = request_body.get('force', False)
         config = request_body.get('config', DEFAULT_MCS_CONF_PATH)
         in_transaction = request_body.get('in_transaction', False)
@@ -894,7 +986,7 @@ class ClusterController:
                 with TransactionManager():
                     response = ClusterHandler.shutdown(config, timeout)
             else:
-                response = ClusterHandler.shutdown(config)
+                response = ClusterHandler.shutdown(config, timeout)
         except CMAPIBasicError as err:
             raise_422_error(module_logger, func_name, err.message)
 
@@ -971,6 +1063,55 @@ class ClusterController:
         }
         logging.debug(
             'Successfully finished stopping MariaDB server on all nodes.'
+        )
+        module_logger.debug(f'{func_name} returns {str(response)}')
+        return response
+
+    @cherrypy.tools.timeit()
+    @cherrypy.tools.json_in()
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
+    def start_upgrade_agent(self):
+        """Handler for /cluster/start-upgrade-agent (PUT) endpoint.
+
+        Starts the upgrade agent process on each node in the cluster.
+        The agent provides a universal command execution API for
+        post-upgrade/downgrade fixes.
+        """
+        func_name = 'cluster_start_upgrade_agent'
+        log_begin(module_logger, func_name)
+
+        request = cherrypy.request
+        request_body = request.json
+        autoshutdown_timeout = request_body.get('autoshutdown_timeout', 0)
+
+        active_nodes = get_active_nodes()
+        all_responses: dict = dict()
+        for node in active_nodes:
+            logging.debug(f'Starting upgrade agent on "{node}".')
+            client = NodeControllerClient(
+                request_timeout=REQUEST_TIMEOUT,
+                base_url=f'https://{node}:{CMAPI_PORT}'
+            )
+            try:
+                node_response = client.start_upgrade_agent(
+                    {'autoshutdown_timeout': autoshutdown_timeout}
+                )
+                logging.debug(f'Upgrade agent started on {node}')
+                all_responses[node] = node_response
+            except Exception as err:
+                logging.error(f'Failed to start upgrade agent on {node}: {err}')
+                all_responses[node] = {
+                    'status': 'failed',
+                    'error': str(err)
+                }
+
+        response = {
+            'timestamp': str(datetime.now()),
+            **all_responses
+        }
+        logging.debug(
+            'Finished starting upgrade agent on all nodes.'
         )
         module_logger.debug(f'{func_name} returns {str(response)}')
         return response
@@ -1229,10 +1370,13 @@ class ClusterController:
             client = NodeControllerClient(
                 base_url=f'https://{node}:{CMAPI_PORT}'
             )
-            node_response = client.install_repo(
-                token=token,
-                mariadb_version=mariadb_version
-            )
+            try:
+                node_response = client.install_repo(
+                    token=token,
+                    mariadb_version=mariadb_version
+                )
+            except CMAPIBasicError as err:
+                raise_422_error(module_logger, func_name, err.message)
             logging.debug(f'ES repo installed on {node}')
             all_responses[node] = node_response
         response = {
@@ -1385,33 +1529,22 @@ class ClusterController:
     @cherrypy.tools.timeit()
     @cherrypy.tools.json_in()
     @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
     def set_api_key(self):
-        """Handler for /cluster/apikey-set (PUT)
-
-        Only for cli tool usage.
-        """
+        """Handler for /cluster/apikey-set (PUT)"""
         func_name = 'cluster_set_api_key'
         module_logger.debug('Start setting API key to all nodes in cluster.')
         request = cherrypy.request
         request_body = request.json
         new_api_key = dequote(request_body.get('api_key', ''))
-        totp_key = request_body.get('verification_key', '')
 
-        if not totp_key or not new_api_key:
-            # not show which arguments in error message because endpoint for
-            # cli tool or internal usage only
+        if not new_api_key:
             raise_422_error(
                 module_logger, func_name, 'Missing required arguments.'
             )
 
-        totp = pyotp.TOTP(SECRET_KEY)
-        if not totp.verify(totp_key):
-            raise_422_error(
-                module_logger, func_name, 'Wrong verification key.'
-            )
-
         with cmapi_error_to_422(module_logger, func_name):
-            response = ClusterHandler.set_api_key(new_api_key, totp_key)
+            response = ClusterHandler.set_api_key(new_api_key)
 
         module_logger.debug(f'{func_name} returns {str(response)}')
         return response
@@ -1474,6 +1607,7 @@ class ApiKeyController:
     @cherrypy.tools.timeit()
     @cherrypy.tools.json_in()
     @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
     def set_api_key(self):
         """Handler for /node/apikey-set (PUT)
 
@@ -1484,19 +1618,10 @@ class ApiKeyController:
         request = cherrypy.request
         request_body = request.json
         new_api_key = dequote(request_body.get('api_key', ''))
-        totp_key = request_body.get('verification_key', '')
 
-        if not totp_key or not new_api_key:
-            # not show which arguments in error message because endpoint for
-            # internal usage only
+        if not new_api_key:
             raise_422_error(
                 module_logger, func_name, 'Missing required arguments.'
-            )
-
-        totp = pyotp.TOTP(SECRET_KEY)
-        if not totp.verify(totp_key):
-            raise_422_error(
-                module_logger, func_name, 'Wrong verification key.'
             )
 
         config_filepath = request.app.config['config']['path']
@@ -1584,7 +1709,7 @@ class NodeProcessController():
 
         request = cherrypy.request
         request_body = request.json
-        timeout = request_body.get('timeout', 10)
+        timeout = request_body.get('timeout', DMLPROC_SHUTDOWN_TIMEOUT)
         force = request_body.get('force', False)
 
         if force:
@@ -1614,8 +1739,10 @@ class NodeProcessController():
         """Handler for /node/is_process_running (GET) endpoint."""
         func_name = 'get_process_running'
         log_begin(module_logger, func_name)
-
-        process_running = MCSProcessManager.is_service_running(process_name)
+        if process_name in ALL_MCS_PROGS:
+            process_running = MCSProcessManager.is_service_running(process_name)
+        else:
+            process_running = ContainerDispatcher.is_service_running(process_name)
 
         response = {
             'timestamp': str(datetime.now()),
@@ -1653,12 +1780,14 @@ class NodeController:
     @cherrypy.tools.timeit()
     @cherrypy.tools.json_out()
     @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
-    def latest_mdb_version(self):
+    def latest_mdb_version(self, mdb_ver_prefix=''):
         """Handler for /node/latest-mdb-version (GET) endpoint."""
         func_name = 'get_latest_mdb_version'
         log_begin(module_logger, func_name)
         try:
-            version = MariaDBESRepoManager.get_latest_tested_mdb_version()
+            version = MariaDBESRepoManager.get_latest_tested_mdb_version(
+                mdb_ver_prefix=mdb_ver_prefix
+            )
         except CMAPIBasicError as err:
             raise_422_error(module_logger, func_name, err.message)
         response = {
@@ -1721,7 +1850,7 @@ class NodeController:
     @cherrypy.tools.json_out()
     @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
     def start_mariadb(self):
-        """Handler for /node/start_mariadb (PUT) endpoint."""
+        """Handler for /node/start-mariadb (PUT) endpoint."""
         func_name = 'node_start_mariadb'
         log_begin(module_logger, func_name)
         req = cherrypy.request
@@ -1770,6 +1899,110 @@ class NodeController:
     @cherrypy.tools.json_in()
     @cherrypy.tools.json_out()
     @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
+    def start_upgrade_agent(self):
+        """Handler for /node/start-upgrade-agent (PUT) endpoint.
+
+        Starts the upgrade agent process on this node. The agent provides
+        a universal command execution API for post-upgrade/downgrade fixes.
+        It runs on port 8619 and uses the CMAPI API key for authentication.
+        """
+
+        func_name = 'node_start_upgrade_agent'
+        log_begin(module_logger, func_name)
+
+        request_body = cherrypy.request.json
+        autoshutdown_timeout = request_body.get('autoshutdown_timeout', 0)
+
+        cfg_parser = get_config_parser()
+        api_key = get_current_key(cfg_parser)
+
+        if not api_key:
+            raise_422_error(
+                module_logger, func_name,
+                'API key not configured. Cannot start upgrade agent.'
+            )
+
+        my_env = os.environ.copy()
+        my_env['PYTHONPATH'] = CMAPI_PYTHON_DEPS_PATH
+
+        # NOTE: When CMAPI is started by systemd, child processes inherit its
+        # cgroup. During CMAPI upgrade/restart systemd may kill everything in
+        # the service cgroup, including the upgrade agent.
+        #
+        # To make the agent survive, start it via `systemd-run` as a transient
+        # scope unit (new cgroup).
+        upgrade_agent_run_cmd = [
+            CMAPI_PYTHON_BIN,
+            '-m',
+            UPGRADE_AGENT_MODULE,
+            '--api-key', api_key,
+            '--autoshutdown-timeout', str(autoshutdown_timeout),
+            '--log-file', os.path.join(UPGRADE_DIR, 'upgrade_agent.log'),
+        ]
+
+        if not MCSProcessManager.dispatcher_name == 'systemd':
+            raise_422_error(
+                module_logger,
+                func_name,
+                'Non-systemd installations not supported for upgrade agent.',
+                exc_info=False,
+            )
+
+        # Use a stable unit name so it can be managed predictably.
+        # systemd will refuse to start if an active unit with the same
+        # name already exists.
+        unit_name = 'cmapi-upgrade-agent'
+
+        # If the unit is already active, treat this call as idempotent.
+        already_running = SystemdDispatcher.is_service_running(
+            f'{unit_name}.scope', use_sudo=False
+        )
+        ok: bool = False
+        output: str = ''
+        if already_running:
+            module_logger.info(
+                'Upgrade agent unit already active (%s.scope); skipping start',
+                unit_name,
+            )
+            ok = True
+        else:
+            # Use a transient *scope* unit: it becomes independent from
+            # CMAPI's service cgroup but keeps "run this process" semantics.
+            # --collect ensures systemd cleans up the unit after exit.
+            start_cmd = ' '.join(
+                [
+                    'systemd-run',
+                    '--scope',
+                    f'--unit={shlex.quote(unit_name)}',
+                    '--collect',
+                    '--property=KillMode=process',
+                    '--quiet',
+                    *[shlex.quote(a) for a in upgrade_agent_run_cmd],
+                ]
+            )
+            module_logger.info(
+                'Starting upgrade agent via systemd-run: %s', unit_name
+            )
+            ok, output = BaseDispatcher.exec_command(
+                start_cmd, env=my_env, daemonize=True
+            )
+        if not ok:
+            raise_422_error(
+                module_logger, func_name,
+                f'Failed to start upgrade agent. Output: {output}'
+            )
+
+        response = {
+            'timestamp': str(datetime.now()),
+            'status': 'already_running' if already_running else 'started',
+        }
+        module_logger.debug(f'{func_name} returns {str(response)}')
+        return response
+
+    @cherrypy.tools.timeit()
+    @cherrypy.tools.json_in()
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
     def install_repo(self):
         """Handler for /node/install-repo (PUT) endpoint."""
         func_name = 'node_install_repo'
@@ -1810,18 +2043,20 @@ class NodeController:
         mdb_pkg_name: str
         mcs_pkg_name: str
         cmapi_pkg_name: str
-        if os_name in ['ubuntu', 'debian']:
-            mdb_pkg_name = MDB_SERVER_PACKAGE_NAME.deb
-            mcs_pkg_name = MDB_CS_PACKAGE_NAME.deb
-            cmapi_pkg_name = CMAPI_PACKAGE_NAME.deb
-        elif os_name in ['centos', 'rhel', 'rocky']:
-            mdb_pkg_name = MDB_SERVER_PACKAGE_NAME.rhel
-            mcs_pkg_name = MDB_CS_PACKAGE_NAME.rhel
-            cmapi_pkg_name = CMAPI_PACKAGE_NAME.rhel
-        else:
+        try:
+            pkg_type = get_pkg_type(os_name)
+        except ValueError:
             raise_422_error(
                 module_logger, func_name, f'Unsupported OS type: {os_name}'
             )
+        if pkg_type == PkgType.DEB:
+            mdb_pkg_name = MDB_SERVER_PACKAGE_NAME.deb
+            mcs_pkg_name = MDB_CS_PACKAGE_NAME.deb
+            cmapi_pkg_name = CMAPI_PACKAGE_NAME.deb
+        elif pkg_type == PkgType.RPM:
+            mdb_pkg_name = MDB_SERVER_PACKAGE_NAME.rhel
+            mcs_pkg_name = MDB_CS_PACKAGE_NAME.rhel
+            cmapi_pkg_name = CMAPI_PACKAGE_NAME.rhel
 
         try:
             repo_versions = {
@@ -1933,6 +2168,7 @@ class NodeController:
     def check_shared_file(self, file_path, check_sum):
         func_name = 'check_shared_file'
         log_begin(module_logger, func_name)
+        logger = logging.getLogger('shared_storage_monitor')
         ACCEPTED_PATHS = (
             '/var/lib/columnstore/data1/',
             '/var/lib/columnstore/storagemanager/metadata/data1/'
@@ -1942,28 +2178,176 @@ class NodeController:
 
         success = True
         file_path_obj = Path(file_path)
-        logging.debug(f'Checking shared file at {file_path} with md5 {check_sum}.')
+        logger.debug(f'Checking shared file at {file_path} with md5 {check_sum}.')
         if not file_path_obj.exists():
             success = False
-            logging.debug(f'Shared file {file_path} does not exist.')
+            logger.debug(f'Shared file {file_path} does not exist.')
         else:
             with file_path_obj.open(mode='rb') as file_to_check:
                 data = file_to_check.read()
                 calculated_md5 = hashlib.md5(data).hexdigest()
             if calculated_md5 != check_sum:
-                logging.debug(
+                logger.debug(
                     f'Shared file at {file_path} md5 {calculated_md5} does not match given md5 {check_sum}.'
                 )
                 success = False
         if success:
-            logging.debug(f'Shared file {file_path} md5 matches {check_sum}.')
+            logger.debug(f'Shared file {file_path} md5 matches {check_sum}.')
 
         response = {
             'timestamp': str(datetime.now()),
             'success': success
         }
-        logging.debug(f'{func_name} returns {str(response)}')
+        logger.debug(f'{func_name} returns {str(response)}')
         return response
+
+    @cherrypy.tools.timeit()
+    @cherrypy.tools.json_in()
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
+    def download_s3_file(self):
+        """Handler for /node/download-s3-file (PUT) endpoint.
+
+        Downloads a file from S3/GCS to a specified local path on this node.
+        Used by load_s3data mode 2 to distribute data files to all PMs.
+        """
+        func_name = 'download_s3_file'
+        log_begin(module_logger, func_name)
+
+        request_body = cherrypy.request.json
+        bucket = request_body.get('bucket')
+        filename = request_body.get('filename')
+        key = request_body.get('key')
+        secret = request_body.get('secret')
+        region = request_body.get('region', '')
+        storage = request_body.get('storage')
+        target_path = request_body.get('target_path')
+
+        if not all([bucket, filename, key, secret, storage, target_path]):
+            raise_422_error(
+                module_logger, func_name,
+                'Missing required parameters: bucket, filename, key, secret, '
+                'storage, target_path'
+            )
+
+        ACCEPTED_DIRS = ('/tmp/',)
+        if not target_path.startswith(ACCEPTED_DIRS):
+            raise_422_error(
+                module_logger, func_name,
+                f'Target_path must start with one of {ACCEPTED_DIRS}'
+            )
+
+        target_dir = os.path.dirname(target_path)
+        os.makedirs(target_dir, exist_ok=True)
+
+        try:
+            if storage == 'aws':
+                my_env = os.environ.copy()
+                my_env['AWS_ACCESS_KEY_ID'] = key
+                my_env['AWS_SECRET_ACCESS_KEY'] = secret
+                my_env['PYTHONPATH'] = CMAPI_PYTHON_DEPS_PATH
+
+                aws_cli_binary = os.path.join(
+                    CMAPI_PYTHON_BINARY_DEPS_PATH, 'aws'
+                )
+                s3_url = furl.furl(bucket).add(path=filename).url
+                aws_command_line = [
+                    CMAPI_PYTHON_BIN, aws_cli_binary,
+                    's3', 'cp', '--source-region', region, s3_url, target_path
+                ]
+                module_logger.debug(
+                    f'download_s3_file AWS cmd: {" ".join(aws_command_line)}'
+                )
+                result = run(
+                    aws_command_line, env=my_env, capture_output=True,
+                    encoding='utf-8', check=True
+                )
+            elif storage == 'gs':
+                my_env = os.environ.copy()
+                my_env['PYTHONPATH'] = CMAPI_PYTHON_DEPS_PATH
+                gs_cli_binary = os.path.join(
+                    CMAPI_PYTHON_BINARY_DEPS_PATH, 'gsutil'
+                )
+                temporary_config = os.path.join(
+                    tempfile.gettempdir(),
+                    '.boto.' + str(uuid.uuid4())
+                )
+                my_env['BOTO_CONFIG'] = temporary_config
+                project_id = 'project_id'
+                config_cmd = (
+                    f'/usr/bin/bash -c '
+                    f'\'echo -e "{key}\n{secret}\n{project_id}"\' | '
+                    f'{CMAPI_PYTHON_BIN} {gs_cli_binary} '
+                    f'config -a -o {temporary_config}'
+                )
+                run(config_cmd, capture_output=True, shell=True,
+                    encoding='utf-8', check=True, env=my_env)
+
+                gs_url = furl.furl(bucket).add(path=filename).url
+                gs_command_line = [
+                    CMAPI_PYTHON_BIN, gs_cli_binary, 'cp', gs_url, target_path
+                ]
+                module_logger.debug(
+                    f'download_s3_file GS cmd: {" ".join(gs_command_line)}'
+                )
+                result = run(
+                    gs_command_line, env=my_env, capture_output=True,
+                    encoding='utf-8', check=True
+                )
+                if os.path.exists(temporary_config):
+                    os.remove(temporary_config)
+            else:
+                raise_422_error(
+                    module_logger, func_name,
+                    f'Unknown storage type: {storage}'
+                )
+        except CalledProcessError as exc:
+            raise_422_error(
+                module_logger, func_name,
+                f'S3 download failed: {exc.stderr or exc.stdout}'
+            )
+
+        response = {
+            'timestamp': str(datetime.now()),
+            'success': True,
+            'target_path': target_path
+        }
+        module_logger.debug(f'{func_name} returns {str(response)}')
+        return response
+
+    @cherrypy.tools.timeit()
+    @cherrypy.tools.json_in()
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
+    def delete_load_file(self):
+        """Handler for /node/delete-load-file (PUT) endpoint.
+
+        Deletes a previously downloaded load file from this node.
+        Used for cleanup after mode 2 cpimport finishes.
+        """
+        func_name = 'delete_load_file'
+        log_begin(module_logger, func_name)
+
+        request_body = cherrypy.request.json
+        target_path = request_body.get('target_path')
+
+        if not target_path:
+            raise_422_error(
+                module_logger, func_name, 'Missing target_path parameter'
+            )
+
+        ACCEPTED_DIRS = ('/tmp/', '/var/lib/columnstore/', '/var/tmp/')
+        if not target_path.startswith(ACCEPTED_DIRS):
+            raise_422_error(
+                module_logger, func_name,
+                f'target_path must start with one of {ACCEPTED_DIRS}'
+            )
+
+        if os.path.exists(target_path):
+            os.remove(target_path)
+            module_logger.debug(f'Deleted load file: {target_path}')
+
+        return {'timestamp': str(datetime.now()), 'success': True}
 
     @cherrypy.tools.timeit()
     @cherrypy.tools.json_in()
@@ -1979,12 +2363,13 @@ class NodeController:
         log_begin(module_logger, func_name)
 
         request_body = cherrypy.request.json
-        try:
-            request_stateful_config = StatefulConfigModel.model_validate(
-                request_body.get('stateful_config_dict')
-            )
-        except ValidationError as exp:
-            raise_422_error(module_logger, func_name,f'Invalid request body: {exp.errors()}')
+        request_stateful_config = validate_or_422(
+            StatefulConfigModel,
+            request_body.get('stateful_config_dict'),
+            module_logger,
+            func_name,
+            prefix='Invalid request body',
+        )
 
         success = AppStatefulConfig.apply_update(request_stateful_config)
         if not success:
@@ -1996,3 +2381,52 @@ class NodeController:
             )
 
         return {'timestamp': str(datetime.now()), 'success': success}
+
+
+class CmapiConfigPatchModel(BaseModel):
+    failover_sampling_interval_seconds: Optional[int] = Field(default=None, ge=1)
+
+    @model_validator(mode='after')
+    def ensure_any_present(self):
+        if self.failover_sampling_interval_seconds is None:
+            raise ValueError('At least one field must be provided')
+        return self
+
+
+class CmapiConfigController:
+    @cherrypy.tools.timeit()
+    @cherrypy.tools.json_in()
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
+    def patch_cmapi_config(self):
+        """Update our own CMAPI config section in Columnstore.xml"""
+        func_name = 'patch_cmapi_config'
+        log_begin(module_logger, func_name)
+
+        req_model = validate_or_422(
+            CmapiConfigPatchModel,
+            cherrypy.request.json,
+            module_logger,
+            func_name,
+            prefix='Invalid payload',
+        )
+
+        # Update Columnstore.xml under <CMAPIConfig>
+        nc = NodeConfig()
+        with nc.modify_config(DEFAULT_MCS_CONF_PATH) as root:
+            cmapi_node = helpers.get_or_create_child_xml_node(root, 'CMAPIConfig')
+
+            # Failover sampling interval
+            if req_model.failover_sampling_interval_seconds is not None:
+                node = helpers.get_or_create_child_xml_node(cmapi_node, 'FailoverSamplingIntervalSeconds')
+                node.text = str(req_model.failover_sampling_interval_seconds)
+
+        with exc_to_422(module_logger, func_name, prefix='Failed to bump config revision'):
+            helpers.update_revision_and_manager(input_config_filename=DEFAULT_MCS_CONF_PATH)
+
+        # Broadcast updated config
+        with cmapi_error_to_422(module_logger, func_name):
+            with TransactionManager() as txn:
+                helpers.broadcast_new_config(nodes=txn.success_txn_nodes)
+
+        return {'timestamp': str(datetime.now())}

@@ -9,6 +9,7 @@ from cmapi_server.controllers.endpoints import (
     CommitController, ConfigController, ExtentMapController,
     LoggingConfigController, NodeController, NodeProcessController,
     RollbackController, ShutdownController, StartController, StatusController,
+    CmapiConfigController,
 )
 from cmapi_server.controllers.s3dataload import S3DataLoadController
 
@@ -205,7 +206,7 @@ dispatcher.connect(
 )
 
 
-# /_version/cluster/node/ (POST, PUT)
+# /_version/cluster/load_s3data (POST, PUT)
 dispatcher.connect(name = 'cluster_load_s3data',
                    route = f'/cmapi/{_version}/cluster/load_s3data',
                    action = 'load_s3data',
@@ -363,6 +364,26 @@ dispatcher.connect(
 )
 
 
+# /_version/node/start-upgrade-agent (PUT)
+dispatcher.connect(
+    name = 'node_start_upgrade_agent',
+    route = f'/cmapi/{_version}/node/start-upgrade-agent',
+    action = 'start_upgrade_agent',
+    controller = NodeController(),
+    conditions = {'method': ['PUT']}
+)
+
+
+# /_version/cluster/start-upgrade-agent (PUT)
+dispatcher.connect(
+    name = 'cluster_start_upgrade_agent',
+    route = f'/cmapi/{_version}/cluster/start-upgrade-agent',
+    action = 'start_upgrade_agent',
+    controller = ClusterController(),
+    conditions = {'method': ['PUT']}
+)
+
+
 # /_version/node/install-repo (PUT)
 dispatcher.connect(
     name = 'node_install_repo',
@@ -463,6 +484,26 @@ dispatcher.connect(
 )
 
 
+# /_version/node/download-s3-file/ (PUT)
+dispatcher.connect(
+    name = 'node_download_s3_file',
+    route = f'/cmapi/{_version}/node/download-s3-file',
+    action = 'download_s3_file',
+    controller = NodeController(),
+    conditions = {'method': ['PUT']}
+)
+
+
+# /_version/node/delete-load-file/ (PUT)
+dispatcher.connect(
+    name = 'node_delete_load_file',
+    route = f'/cmapi/{_version}/node/delete-load-file',
+    action = 'delete_load_file',
+    controller = NodeController(),
+    conditions = {'method': ['PUT']}
+)
+
+
 # /_version/cluster/check-shared-storage/ (PUT)
 dispatcher.connect(
     name = 'cluster_check_shared_storage',
@@ -482,8 +523,16 @@ dispatcher.connect(
     conditions = {'method': ['PUT']}
 )
 
+# /_version/cmapi_config (PATCH)
+dispatcher.connect(
+    name = 'cmapi_config',
+    route = f'/cmapi/{_version}/cmapi_config',
+    action = 'patch_cmapi_config',
+    controller = CmapiConfigController(),
+    conditions = {'method': ['PATCH']}
+)
 
-def jsonify_error(status, message, traceback, version): \
+def jsonify_error(status, message, traceback, version):
     # pylint: disable=unused-argument
     """JSONify all CherryPy error responses (created by raising the
     cherrypy.HTTPError exception)

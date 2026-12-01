@@ -14,6 +14,9 @@ DEFAULT_MCS_CONF_PATH = os.path.join(MCS_ETC_PATH, 'Columnstore.xml')
 # default Storage Manager config path
 DEFAULT_SM_CONF_PATH = os.path.join(MCS_ETC_PATH, 'storagemanager.cnf')
 
+# MCSLOGDIR (in mcs engine code) and related paths
+MCS_LOG_PATH = '/var/log/mariadb/columnstore'
+
 # MCSDATADIR (in mcs engine code) and related paths
 MCS_DATA_PATH = '/var/lib/columnstore'
 MCS_MODULE_FILE_PATH = os.path.join(MCS_DATA_PATH, 'local/module')
@@ -42,6 +45,8 @@ CMAPI_CONF_PATH = os.path.join(MCS_ETC_PATH, CMAPI_CONFIG_FILENAME)
 # TOTP secret key
 SECRET_KEY = 'MCSIsTheBestEver'  # not just a random string! (base32)
 
+DEFAULT_FAILOVER_SAMPLING_INTERVAL_SECS = 30
+
 
 # network constants
 # according to https://www.ibm.com/docs/en/storage-sentinel/1.1.2?topic=installation-map-your-local-host-loopback-address
@@ -58,12 +63,16 @@ LOCALHOST_HOSTNAMES = {
 LOCALHOSTS = LOCALHOST_IPS.union(LOCALHOST_HOSTNAMES)
 
 CMAPI_INSTALL_PATH = '/usr/share/columnstore/cmapi/'
-CMAPI_PYTHON_BIN = os.path.join(CMAPI_INSTALL_PATH, "python/bin/python3")
-CMAPI_PYTHON_DEPS_PATH = os.path.join(CMAPI_INSTALL_PATH, "deps")
-CMAPI_PYTHON_BINARY_DEPS_PATH = os.path.join(CMAPI_PYTHON_DEPS_PATH, "bin")
-CMAPI_SINGLE_NODE_XML = os.path.join(
-    CMAPI_INSTALL_PATH, 'cmapi_server/SingleNode.xml'
-)
+CMAPI_PYTHON_BIN = os.path.join(CMAPI_INSTALL_PATH, 'python/bin/python3')
+CMAPI_PYTHON_DEPS_PATH = os.path.join(CMAPI_INSTALL_PATH, 'deps')
+CMAPI_PYTHON_BINARY_DEPS_PATH = os.path.join(CMAPI_PYTHON_DEPS_PATH, 'bin')
+CMAPI_SERVER_INSTALL_PATH = os.path.join(CMAPI_INSTALL_PATH, 'cmapi_server')
+CMAPI_SINGLE_NODE_XML = os.path.join(CMAPI_SERVER_INSTALL_PATH, 'SingleNode.xml')
+
+# default self-signed certificate paths and validity period
+CMAPI_CERT_PATH = os.path.join(CMAPI_SERVER_INSTALL_PATH, 'self-signed.crt')
+CMAPI_KEY_PATH = os.path.join(CMAPI_SERVER_INSTALL_PATH, 'self-signed.key')
+CERT_DAYS = 365
 
 class MCSProgs(str, Enum):
     STORAGE_MANAGER = 'StorageManager'
@@ -95,7 +104,7 @@ ALL_MCS_PROGS: dict[MCSProgs, ProgInfo] = {
     MCSProgs.CONTROLLER_NODE: ProgInfo(11, 'mcs-controllernode', 'fg', True),
     MCSProgs.PRIM_PROC: ProgInfo(5, 'mcs-primproc', '', False, 1),
     MCSProgs.WRITE_ENGINE_SERVER: ProgInfo(7, 'mcs-writeengineserver', '', False, 3),
-    MCSProgs.DML_PROC: ProgInfo(3, 'mcs-dmlproc', '', False),
+    MCSProgs.DML_PROC: ProgInfo(3, 'mcs-dmlproc', '', False, 1),
     MCSProgs.DDL_PROC: ProgInfo(1, 'mcs-ddlproc', '', False),
 }
 
@@ -103,7 +112,6 @@ ALL_MCS_PROGS: dict[MCSProgs, ProgInfo] = {
 MCS_INSTALL_BIN = '/usr/bin'
 IFLAG = os.path.join(MCS_ETC_PATH, 'container-initialized')
 LIBJEMALLOC_DEFAULT_PATH = os.path.join(MCS_DATA_PATH, 'libjemalloc.so.2')
-MCS_LOG_PATH = '/var/log/mariadb/columnstore'
 
 # BRM shmem lock inspection/reset tool
 SHMEM_LOCKS_PATH = os.path.join(MCS_INSTALL_BIN, 'mcs-shmem-locks')
@@ -114,20 +122,34 @@ MCS_BACKUP_MANAGER_SH = os.path.join(MCS_INSTALL_BIN, 'mcs_backup_manager.sh')
 CMAPI_PORT = 8640  #TODO: use it in all places
 CURRENT_NODE_CMAPI_URL = f'https://localhost:{CMAPI_PORT}'
 REQUEST_TIMEOUT: float = 30.0
-TRANSACTION_TIMEOUT: float = 300.0  # 5 minutes
+
+DMLPROC_SHUTDOWN_TIMEOUT: float = 300.0  # 5 minutes, should be less then LONG_REQUEST_TIMEOUT
+LONG_REQUEST_TIMEOUT: float = 400.0  # should be less than TRANSACTION_TIMEOUT
+TRANSACTION_TIMEOUT: float = 600.0  # 10 minutes
 
 # API version
 _version = '0.4.0'
 
 # constants for packages and repositories
-SUPPORTED_DISTROS = (
-    'ubuntu',
-    'debian',
-    'centos',
-    'rhel',
-    'rocky',
-)
+DEB_DISTROS = ('ubuntu', 'debian')
+RPM_DISTROS = ('centos', 'rhel', 'rocky', 'almalinux')
+SUPPORTED_DISTROS = DEB_DISTROS + RPM_DISTROS
 SUPPORTED_ARCHITECTURES = ('x86_64', 'amd64', 'aarch64', 'arm64')
+
+
+class PkgType(str, Enum):
+    DEB = 'deb'
+    RPM = 'rpm'
+
+
+def get_pkg_type(os_name: str) -> PkgType:
+    """Return the package type for a given OS distribution name."""
+    if os_name in DEB_DISTROS:
+        return PkgType.DEB
+    if os_name in RPM_DISTROS:
+        return PkgType.RPM
+    raise ValueError(f'Unsupported OS type: {os_name}')
+
 
 @dataclass(frozen=True)
 class MultiDistroNamer:
@@ -170,7 +192,6 @@ ES_VERIFY_URL = MultiDistroNamer(
 )
 MDB_GPG_KEY_URL = 'https://supplychain.mariadb.com/MariaDB-Enterprise-GPG-KEY'
 ES_TOKEN_VERIFY_URL = 'https://dlm.mariadb.com/browse/{token}/mariadb_enterprise_server/'
-MDB_LATEST_TESTED_MAJOR = '10.6'
 MDB_LATEST_RELEASES_URL = 'https://dlm.mariadb.com/rest/releases/mariadb_enterprise_server/'
 PKG_GET_VER_CMD = MultiDistroNamer(
     rhel="rpm -q --queryformat '%{{VERSION}}' {package_name}",
@@ -180,3 +201,20 @@ PKG_GET_VER_CMD = MultiDistroNamer(
 class ClusterModeEnum(str, Enum):
     READONLY = 'readonly'
     READWRITE = 'readwrite'
+
+
+# Constants for upgrade agent
+UPGRADE_AGENT_PORT = 8619
+UPGRADE_AGENT_START_TIMEOUT = 30  # seconds to wait for agent to start
+UPGRADE_AGENT_DEFAULT_EXEC_TIMEOUT = 30  # seconds to wait for command execution
+UPGRADE_AGENT_SERVER_TIMEOUT = 3600  # 1 hour default upgrade agent server lifetime
+UPGRADE_AGENT_MODULE = 'cmapi_server.managers.upgrade.upgrade_agent'
+UPGRADE_DIR = '/tmp/mcs_install_es'
+UPGRADE_BACKUP_DIR = os.path.join(UPGRADE_DIR, 'backup')
+UPGRADE_STALE_REPOS_DIR = os.path.join(UPGRADE_BACKUP_DIR, 'stale_repos')
+UPGRADE_LOG_FILEPATH = os.path.join(UPGRADE_DIR, 'mcs_cli_install_es.log')
+MDB_COLUMNSTORE_RHEL_CNF_PATH = '/etc/my.cnf.d/columnstore.cnf'
+MDB_COLUMNSTORE_DEB_CNF_PATH = '/etc/mysql/mariadb.conf.d/columnstore.cnf'
+# Config options that may not be supported in older MariaDB versions
+UNSUPPORTED_MARIADB_CLI_OPTIONS = ['quick', 'quick-max-column-width']
+CMAPI_SYSTEMD_SERVICE_NAME = 'mariadb-columnstore-cmapi'

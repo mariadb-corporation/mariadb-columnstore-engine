@@ -25,6 +25,7 @@
 #include <sys/types.h>
 #include <sstream>
 #include <thread>
+#include <chrono>
 
 #include "sessionmanager.h"
 #include "socketclosed.h"
@@ -60,7 +61,7 @@
 #define THREAD_EXIT                                                                                    \
   {                                                                                                    \
     mutex.lock();                                                                                      \
-    for (vector<IOSocket*>::iterator _it = activeSessions.begin(); _it != activeSessions.end(); ++_it) \
+    for (auto _it = activeSessions.begin(); _it != activeSessions.end(); ++_it)                        \
       if (p->sock == *_it)                                                                             \
       {                                                                                                \
         activeSessions.erase(_it);                                                                     \
@@ -86,7 +87,7 @@ MasterDBRMNode::MasterDBRMNode()
 
   config = config::Config::makeConfig();
 
-  if (config == NULL)
+  if (config == nullptr)
     throw invalid_argument("MasterDBRMNode: Configuration error.");
 
   runners = 0;
@@ -157,7 +158,7 @@ void MasterDBRMNode::getNumWorkersAndTimeout(size_t& connectTimeoutSecs, const s
 
   stmp = config->getConfig("DBRM_Controller", "NumWorkers");
 
-  if (stmp.length() == 0)
+  if (stmp.empty())
     throw runtime_error(methodName + ": config file error looking for <DBRM_Controller><NumWorkers>");
 
   ltmp = static_cast<int>(config::Config::fromText(stmp));
@@ -167,7 +168,7 @@ void MasterDBRMNode::getNumWorkersAndTimeout(size_t& connectTimeoutSecs, const s
 
   NumWorkers = ltmp;
   stmp = config->getConfig("DBRM_Controller", "WorkerConnectionTimeout");
-  if (stmp.length() > 0)
+  if (!stmp.empty())
   {
     ltmp = static_cast<int>(config::Config::fromText(stmp));
     if (ltmp > 1)
@@ -244,7 +245,7 @@ void MasterDBRMNode::reload()
   reloadCmd = false;
   config = config::Config::makeConfig();
 
-  if (config == NULL)
+  if (config == nullptr)
     throw runtime_error("DBRM Controller: Configuration error.  Reload aborted.");
 
   die = true;
@@ -293,7 +294,7 @@ void MasterDBRMNode::run()
 #endif
     serverLock.lock();
 
-    if (dbrmServer != NULL)
+    if (dbrmServer != nullptr)
       try
       {
         *s = dbrmServer->accept(&MSG_TIMEOUT);
@@ -371,7 +372,7 @@ void MasterDBRMNode::run()
 
   serverLock.lock();
   delete dbrmServer;
-  dbrmServer = NULL;
+  dbrmServer = nullptr;
   serverLock.unlock();
 }
 
@@ -413,7 +414,7 @@ void MasterDBRMNode::msgProcessor()
     else if (msg.length() == 0)
       continue;
 
-    /* Check for an command for the master */
+    /* Check for a command for the master */
     msg.peek(cmd);
 #ifdef BRM_VERBOSE
     cerr << "DBRM Controller: recv'd message " << (int)cmd << " length " << msg.length() << endl;
@@ -541,15 +542,34 @@ void MasterDBRMNode::msgProcessor()
       case DELETE_AI_SEQUENCE: doDeleteAISequence(msg, p); continue;
     }
 
-  retrycmd:
-    uint32_t haltloops = 0;
+    // BEGIN_VB_COPY rewrites the message in place; a retry must not do it a second time
+    bool vbCopyDbRootMapped = false;
 
-  while (halting && ++haltloops < static_cast<uint32_t>(haltTimeout.tv_sec))
+  retrycmd:
+    // By the clock: a reconnect attempt can block for a while
+    auto haltDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(haltTimeout.tv_sec);
+    bool haltTimedOut = false;
+
+    /* A worker that failed a read was most likely restarted. Nothing in a CMAPI cluster sends the
+       halt, reload, resume this used to wait for, so reconnect and retry. */
+    while (halting)
+    {
+      if (std::chrono::steady_clock::now() >= haltDeadline)
+      {
+        haltTimedOut = true;
+        break;
+      }
+
       sleep(1);
+
+      if (haltedOnNetError)
+        reconnectWorkersAfterNetError();
+    }
 
     slaveLock.lock();
 
-    if (haltloops == static_cast<uint32_t>(haltTimeout.tv_sec))
+    // not if the halt ended while this waited for the lock
+    if (haltTimedOut && halting)
     {
       ostringstream os;
       os << "A node is unresponsive for cmd = " << (uint32_t)cmd << ", no reconfigure in at least "
@@ -566,10 +586,20 @@ void MasterDBRMNode::msgProcessor()
       goto out;
     }
 
+    // Ended without a reconnect (RESUME, setreadwrite): the old connections may hold unread replies
+    if (workerSocketsDirty && !resetWorkerConnections())
+    {
+      slaveLock.unlock();
+      log("DBRM Controller: could not reconnect to all workers.  Sending command " + to_string(cmd) +
+          " failed.");
+      sendError(p->sock, ERR_NETWORK);
+      goto out;
+    }
+
     /* TODO: Separate these out-of-band items into separate functions */
 
     /* Need to get the dbroot, convert to vbOID */
-    if (cmd == BEGIN_VB_COPY)
+    if (cmd == BEGIN_VB_COPY && !vbCopyDbRootMapped)
     {
       try
       {
@@ -580,17 +610,18 @@ void MasterDBRMNode::msgProcessor()
         uint16_t* dbRoot = (uint16_t*)&buf[1 + 4];
 
         // If that dbroot has no vboid, create one
-        int16_t err;
-        err = oids.getVBOIDOfDBRoot(*dbRoot);
+        int16_t vboid;
+        vboid = oids.getVBOIDOfDBRoot(*dbRoot);
 
         // cout << "dbRoot " << *dbRoot << " -> vbOID " << err << endl;
-        if (err < 0)
+        if (vboid < 0)
         {
-          err = oids.allocVBOID(*dbRoot);
+          vboid = oids.allocVBOID(*dbRoot);
           //	cout << "  - allocated oid " << err << endl;
         }
 
-        *dbRoot = err;
+        *dbRoot = vboid;
+        vbCopyDbRootMapped = true;
       }
       catch (exception& ex)
       {
@@ -630,13 +661,13 @@ void MasterDBRMNode::msgProcessor()
     /* Release all blocks of lbids on vbRollback or vbCommit */
     if (cmd == VB_ROLLBACK1 || cmd == VB_ROLLBACK2 || cmd == VB_COMMIT)
     {
-      ByteStream params(msg);
+      ByteStream parms(msg);
       VER_t txn;
       uint8_t tmp8;
       uint32_t tmp32;
 
-      params >> tmp8;
-      params >> tmp32;
+      parms >> tmp8;
+      parms >> tmp32;
       txn = tmp32;
       rg->releaseResources(txn);
     }
@@ -786,7 +817,7 @@ void MasterDBRMNode::msgProcessor()
 
   out:
 
-    for (it = responses.begin(); it != responses.end(); it++)
+    for (it = responses.begin(); it != responses.end(); ++it)
       delete *it;
 
     responses.clear();
@@ -796,14 +827,13 @@ void MasterDBRMNode::msgProcessor()
   cerr << "DBRM Controller: closing connection" << endl;
 #endif
   THREAD_EXIT
-  return;
 }
 
 void MasterDBRMNode::distribute(ByteStream* msg)
 {
   uint32_t i;
 
-  for (i = 0, iSlave = slaves.begin(); iSlave != slaves.end() && !halting; iSlave++, i++)
+  for (i = 0, iSlave = slaves.begin(); iSlave != slaves.end() && !halting; ++iSlave, i++)
     try
     {
       (*iSlave)->write(*msg);
@@ -825,16 +855,16 @@ void MasterDBRMNode::distribute(ByteStream* msg)
 // scope of msgProcessor() which instead uses the halting flag for error
 // handling.
 int MasterDBRMNode::gatherResponses(uint8_t cmd, uint32_t cmdMsgLength, vector<ByteStream*>* responses,
-                                    bool& readErrFlag) throw()
+                                    bool& readErrFlag) noexcept
 {
   int i;
-  ByteStream* tmp = 0;
+  ByteStream* tmp = nullptr;
   readErrFlag = false;
 
   // Bug 2258 gather all responses
   int error = 0;
 
-  for (i = 0, iSlave = slaves.begin(); iSlave != slaves.end() && !halting; iSlave++, i++)
+  for (i = 0, iSlave = slaves.begin(); iSlave != slaves.end() && !halting; ++iSlave, i++)
   {
     tmp = new ByteStream();
 
@@ -842,7 +872,7 @@ int MasterDBRMNode::gatherResponses(uint8_t cmd, uint32_t cmdMsgLength, vector<B
     {
       // can't just block for 5 mins
       timespec newtimeout = {10, 0};
-  uint32_t ntRetries = (newtimeout.tv_sec > 0) ? (haltTimeout.tv_sec / newtimeout.tv_sec) : 0;
+      uint32_t ntRetries = (newtimeout.tv_sec > 0) ? (haltTimeout.tv_sec / newtimeout.tv_sec) : 0;
       if (ntRetries == 0)
         ntRetries = 1;
       uint32_t retries = 0;
@@ -864,6 +894,8 @@ int MasterDBRMNode::gatherResponses(uint8_t cmd, uint32_t cmdMsgLength, vector<B
          << (uint32_t)cmd << ", length " << cmdMsgLength << ".  Will see if retry is possible.";
       log(os.str());
 
+      workerSocketsDirty = true;
+      haltedOnNetError = true;
       halting = true;
       readErrFlag = true;
       delete tmp;
@@ -892,6 +924,8 @@ int MasterDBRMNode::gatherResponses(uint8_t cmd, uint32_t cmdMsgLength, vector<B
          << ".  0 length response, possible time-out"
             ".  Will see if retry is possible.";
       log(os.str());
+      workerSocketsDirty = true;
+      haltedOnNetError = true;
       halting = true;
       readErrFlag = true;
       delete tmp;
@@ -957,7 +991,7 @@ int MasterDBRMNode::compareResponses(uint8_t cmd, uint32_t cmdMsgLength,
       return errCode;
   }*/
 
-  for (it = responses.begin(), it2 = it + 1, i = 2; it2 != responses.end(); it++, it2++, i++)
+  for (it = responses.begin(), it2 = it + 1, i = 2; it2 != responses.end(); ++it, ++it2, i++)
     if (**it != **it2 && !halting)
     {
       ostringstream ostr;
@@ -975,7 +1009,7 @@ int MasterDBRMNode::compareResponses(uint8_t cmd, uint32_t cmdMsgLength,
   return errCode;
 }
 
-void MasterDBRMNode::undo() throw()
+void MasterDBRMNode::undo() noexcept
 {
   vector<MessageQueueClient*>::iterator it, lastSlave;
   ByteStream undoMsg;
@@ -992,7 +1026,7 @@ void MasterDBRMNode::undo() throw()
   else
     lastSlave = iSlave;
 
-  for (it = slaves.begin(), i = 1; it != lastSlave; it++, i++)
+  for (it = slaves.begin(), i = 1; it != lastSlave; ++it, i++)
   {
     try
     {
@@ -1011,12 +1045,100 @@ void MasterDBRMNode::undo() throw()
   }
 }
 
+bool MasterDBRMNode::resetWorkerConnections()
+{
+  /* Drop every connection, not only the one that failed: the workers after it were sent the command
+     but their replies were never read, and would be taken as replies to the next command. All of them
+     first, so a worker that can't be reached yet can't leave the others on their old connections. A
+     worker rolls back a command it was never sent a CONFIRM or UNDO for. */
+  for (auto* slave : slaves)
+    slave->shutdown();
+
+  for (auto* slave : slaves)
+  {
+    try
+    {
+      if (!slave->connect())
+        return false;
+    }
+    catch (exception&)
+    {
+      return false;
+    }
+  }
+
+  iSlave = slaves.end();
+  undo();
+  workerSocketsDirty = false;
+  return true;
+}
+
+bool MasterDBRMNode::reconnectWorkersAfterNetError()
+{
+  // Every halted command calls this once a second; one of them is enough
+  boost::unique_lock<boost::mutex> lk(slaveLock, boost::try_to_lock);
+
+  if (!lk.owns_lock() || !halting || !haltedOnNetError || !resetWorkerConnections())
+    return false;
+
+  haltedOnNetError = false;
+  halting = false;
+  log("DBRM Controller: reconnected to all workers after a network error, retrying the command",
+      logging::LOG_TYPE_WARNING);
+  return true;
+}
+
+int MasterDBRMNode::askWorkersOwnerCheck(ByteStream& cmd, vector<ByteStream*>* responses, bool& readErrFlag)
+{
+  boost::mutex::scoped_lock lk(slaveLock);
+  readErrFlag = false;
+
+  // While halted, distribute() and gatherResponses() skip every worker, and no replies would read as
+  // "the owner is gone"
+  if (halting || (workerSocketsDirty && !resetWorkerConnections()))
+    return ERR_NETWORK;
+
+  distribute(&cmd);
+  return gatherResponses(OWNER_CHECK, cmd.length(), responses, readErrFlag);
+}
+
+/* Waited for the responses, not fire and forget.
+ *
+ * A slave holds the changes of a command in a copy of the data area that no
+ * reader can see, and publishes it when it processes this message. A client
+ * told its command is done before that has happened can read the extent map
+ * and fail to find its own change.
+ *
+ * So the reply to the client waits on these */
 void MasterDBRMNode::confirm()
 {
   ByteStream confirmMsg;
 
   confirmMsg << CONFIRM;
   distribute(&confirmMsg);
+
+  vector<ByteStream*> responses;
+  bool readErrFlag = false;
+
+  /* Errors are reported the way they are for every other command: a slave
+     that does not answer sets halting and readErrFlag, which the loop that
+     called this acts on */
+  gatherResponses(CONFIRM, confirmMsg.length(), &responses, readErrFlag);
+
+  /* Not one to reconnect and carry on from: the workers that answered have published the change, and
+     the one that didn't may come back without it (only the first worker journals, here). Read-only now,
+     as the 300 s halt ended before MCOL-6607, but without stalling the next write first. */
+  if (readErrFlag)
+  {
+    readOnly = true;
+    haltedOnNetError = false;
+    halting = false;
+    log("DBRM Controller: lost a worker while confirming a command; the workers may no longer agree.  "
+        "Setting read-only mode.");
+  }
+
+  for (vector<ByteStream*>::iterator it = responses.begin(); it != responses.end(); ++it)
+    delete *it;
 }
 
 void MasterDBRMNode::finalCleanup()
@@ -1027,7 +1149,7 @@ void MasterDBRMNode::finalCleanup()
   cerr << "DBRM Controller: Waiting for threads to finish..." << endl;
 
   delete rg;  // unblocks any waiting transactions
-  rg = NULL;
+  rg = nullptr;
 
   // XXXPAT: assumption here: join_all() blocks until all threads are joined
   // which implies the case where all threads are removed from the group.
@@ -1044,10 +1166,10 @@ void MasterDBRMNode::finalCleanup()
   cerr << "Closing connections" << endl;
 #endif
 
-  for (sIt = slaves.begin(); sIt != slaves.end(); sIt++)
+  for (sIt = slaves.begin(); sIt != slaves.end(); ++sIt)
   {
     MessageQueueClientPool::releaseInstance(*sIt);
-    *sIt = NULL;
+    *sIt = nullptr;
   }
 
   slaves.clear();
@@ -1101,11 +1223,11 @@ void MasterDBRMNode::finalCleanup()
 
   serverLock.lock();
   delete dbrmServer;
-  dbrmServer = NULL;
+  dbrmServer = nullptr;
   serverLock.unlock();
 }
 
-void MasterDBRMNode::sendError(IOSocket* caller, uint8_t err) const throw()
+void MasterDBRMNode::sendError(IOSocket* caller, uint8_t err) const noexcept
 {
   ByteStream msg;
 
@@ -1132,8 +1254,12 @@ void MasterDBRMNode::doHalt(messageqcpp::IOSocket* sock)
   ByteStream reply;
 
   log("Halting...", LOG_TYPE_INFO);
+  // an administrator's halt waits for RESUME; don't let a parked command end it by reconnecting.
+  // workerSocketsDirty stays: the connections still need resetting before the next command
+  haltedOnNetError = false;
   halting = true;
   lock();
+  haltHoldsSlaveLock = true;
   log("Halted", LOG_TYPE_INFO);
   reply << (uint8_t)ERR_OK;
 
@@ -1150,7 +1276,11 @@ void MasterDBRMNode::doResume(messageqcpp::IOSocket* sock)
 {
   ByteStream reply;
 
-  unlock();
+  // a halt set by a read error never took the lock, and unlocking a mutex nobody holds is undefined
+  if (haltHoldsSlaveLock.exchange(false))
+    unlock();
+
+  haltedOnNetError = false;
   halting = false;
   log("Resuming", LOG_TYPE_INFO);
   reply << (uint8_t)ERR_OK;
@@ -1169,7 +1299,7 @@ void MasterDBRMNode::doForceClearAllCpimportJobs(messageqcpp::IOSocket* sock)
   std::cout << "doForceClearCpimprtJobs" << std::endl;
 #endif
   ByteStream reply;
-  std::unique_lock lk(cpimportMutex);
+  std::unique_lock lk(jobsMutex);
   sm.clearAllCpimportJobs();
 
   reply << (uint8_t)ERR_OK;
@@ -1180,6 +1310,11 @@ void MasterDBRMNode::doForceClearAllCpimportJobs(messageqcpp::IOSocket* sock)
   catch (exception&)
   {
   }
+
+  if (waitToFinishJobs)
+  {
+    jobsCond.notify_one();
+  }
 }
 
 void MasterDBRMNode::doStartReadOnly(messageqcpp::IOSocket* sock)
@@ -1189,26 +1324,35 @@ void MasterDBRMNode::doStartReadOnly(messageqcpp::IOSocket* sock)
 #endif
   ByteStream reply;
 
-  // Spawn a new thread and detach it, we cannot block `msgProcessor`.
-  std::thread readonlyAdjuster(
-      [this]()
-      {
-        std::unique_lock lk(cpimportMutex);
-        if (sm.getCpimportJobsCount() != 0)
+  std::unique_lock lk(jobsMutex);
+  if (!waitToFinishJobs)
+  {
+    // Spawn a new thread and detach it, we cannot block `msgProcessor`.
+    std::thread readonlyAdjuster(
+        [this]()
         {
-          waitToFinishJobs = true;
-          // Wait until all cpimort jobs are done.
-          cpimportJobsCond.wait(lk, [this]() { return sm.getCpimportJobsCount() == 0; });
-          setReadOnly(true);
-          waitToFinishJobs = false;
-        }
-        else
-        {
-          setReadOnly(true);
-        }
-      });
+          std::unique_lock lk(jobsMutex);
+          if (waitToFinishJobs)
+          {
+            // There was another readonlyAdjuster spawned
+            return;
+          }
+          else if (sm.getCpimportJobsCount() != 0 || sm.getTxnCount() != 0)
+          {
+            waitToFinishJobs = true;
+            // Wait until all cpimort jobs are done.
+            jobsCond.wait(lk, [this]() { return sm.getCpimportJobsCount() == 0 && sm.getTxnCount() == 0; });
+            setReadOnly(true);
+            waitToFinishJobs = false;
+          }
+          else
+          {
+            setReadOnly(true);
+          }
+        });
 
-  readonlyAdjuster.detach();
+    readonlyAdjuster.detach();
+  }
 
   reply << (uint8_t)ERR_OK;
   try
@@ -1283,6 +1427,12 @@ void MasterDBRMNode::doReload(messageqcpp::IOSocket* sock)
     throw;
   }
 
+  // Without a HALT before it, commands may be using the connections this replaces
+  boost::unique_lock<boost::mutex> lk(slaveLock, boost::defer_lock);
+
+  if (!haltHoldsSlaveLock)
+    lk.lock();
+
   for (int i = 0; i < (int)slaves.size(); i++)
   {
     MessageQueueClientPool::deleteInstance(slaves[i]);
@@ -1295,6 +1445,12 @@ void MasterDBRMNode::doReload(messageqcpp::IOSocket* sock)
 
   iSlave = slaves.end();
   undo();
+  workerSocketsDirty = false;
+
+  /* A halt from a read error would otherwise run out its 300 s and set read-only after this cleared
+     it. An administrator's halt still waits for RESUME. */
+  if (haltedOnNetError.exchange(false))
+    halting = false;
 
   readOnly = false;
 
@@ -1345,18 +1501,15 @@ void MasterDBRMNode::doGetSystemCatalog(ByteStream& /*msg*/, ThreadParams* p)
 
   reply << (uint32_t)catalog_tables.size();
 
-  for (std::vector<std::pair<execplan::CalpontSystemCatalog::OID,
-                             execplan::CalpontSystemCatalog::TableName> >::const_iterator it =
-           catalog_tables.begin();
-       it != catalog_tables.end(); ++it)
+  for (auto it = catalog_tables.begin(); it != catalog_tables.end(); ++it)
   {
-    execplan::CalpontSystemCatalog::TableInfo tb_info = systemCatalogPtr->tableInfo((*it).second);
-    reply << (uint32_t)(*it).first;
-    reply << (*it).second.schema;
-    reply << (*it).second.table;
+    execplan::CalpontSystemCatalog::TableInfo tb_info = systemCatalogPtr->tableInfo(it->second);
+    reply << (uint32_t)it->first;
+    reply << it->second.schema;
+    reply << it->second.table;
     reply << (uint32_t)tb_info.numOfCols;
     execplan::CalpontSystemCatalog::RIDList column_rid_list =
-        systemCatalogPtr->columnRIDs((*it).second, true);
+        systemCatalogPtr->columnRIDs(it->second, true);
 
     for (size_t col_num = 0; col_num < column_rid_list.size(); col_num++)
     {
@@ -1433,50 +1586,34 @@ void MasterDBRMNode::doNewCpimportJob(ThreadParams* p)
   std::cerr << "doNewCpimportJob" << std::endl;
 #endif
   ByteStream reply;
-  uint32_t jobId;
 
-  std::unique_lock lk(cpimportMutex);
-  // That means that controller node is waiting untill all active cpimport jobs are done.
+  std::unique_lock lk(jobsMutex);
+  // That means that controller node is waiting until all active jobs are done.
   // We cannot block `msgProcessor` and cannot create a new job, so exit with `readonly` code.
   if (waitToFinishJobs)
   {
     reply << (uint8_t)ERR_READONLY;
+  }
+  else
+  {
     try
     {
-      p->sock->write(reply);
+      uint32_t jobId = sm.newCpimportJob();
+      reply << (uint8_t)ERR_OK;
+      reply << (uint32_t)jobId;
     }
-    catch (...)
+    catch (exception&)
     {
+      reply.reset();
+      reply << (uint8_t)ERR_FAILURE;
     }
-    return;
   }
 
-  try
-  {
-    jobId = sm.newCpimportJob();
-  }
-  catch (exception&)
-  {
-    reply.reset();
-    reply << (uint8_t)ERR_FAILURE;
-    try
-    {
-      p->sock->write(reply);
-    }
-    catch (...)
-    {
-    }
-
-    return;
-  }
-
-  reply << (uint8_t)ERR_OK;
-  reply << (uint32_t)jobId;
   try
   {
     p->sock->write(reply);
   }
-  catch (exception&)
+  catch (...)
   {
   }
 }
@@ -1489,29 +1626,20 @@ void MasterDBRMNode::doFinishCpimportJob(ByteStream& msg, ThreadParams* p)
   ByteStream reply;
   uint32_t cpimportJob;
   uint8_t cmd;
-  std::unique_lock lk(cpimportMutex);
+  std::unique_lock lk(jobsMutex);
 
   msg >> cmd;
   msg >> cpimportJob;
   try
   {
     sm.finishCpimortJob(cpimportJob);
+    reply << (uint8_t)ERR_OK;
   }
   catch (exception&)
   {
     reply << (uint8_t)ERR_FAILURE;
-    try
-    {
-      p->sock->write(reply);
-    }
-    catch (...)
-    {
-    }
-
-    return;
   }
 
-  reply << (uint8_t)ERR_OK;
   try
   {
     p->sock->write(reply);
@@ -1521,90 +1649,46 @@ void MasterDBRMNode::doFinishCpimportJob(ByteStream& msg, ThreadParams* p)
   }
 
   if (waitToFinishJobs && sm.getCpimportJobsCount() == 0)
-    cpimportJobsCond.notify_one();
+  {
+    jobsCond.notify_one();
+  }
 }
 
 void MasterDBRMNode::doNewTxnID(ByteStream& msg, ThreadParams* p)
 {
   ByteStream reply;
-  TxnID txnid;
-  uint32_t sessionID;
-  uint8_t block, cmd, isDDL;
 
-  try
+  std::unique_lock lk(jobsMutex);
+  // That means that controller node is waiting until all active jobs are done.
+  // We cannot block `msgProcessor` and cannot create a new job, so exit with `readonly` code.
+  if (waitToFinishJobs)
   {
-    msg >> cmd;
-    msg >> sessionID;
-    msg >> block;
-    msg >> isDDL;
-    txnid = sm.newTxnID(sessionID, (block != 0), (isDDL != 0));
-    reply << (uint8_t)ERR_OK;
-    reply << (uint32_t)txnid.id;
-    reply << (uint8_t)txnid.valid;
-#ifdef BRM_VERBOSE
-    cerr << "newTxnID returning id=" << txnid.id << " valid=" << txnid.valid << endl;
-#endif
+    reply << (uint8_t)ERR_READONLY;
   }
-  catch (exception&)
+  else
   {
-    reply.reset();
-    reply << (uint8_t)ERR_FAILURE;
-
     try
     {
-      p->sock->write(reply);
-    }
-    catch (...)
-    {
-    }
-
-    return;
-  }
-
-  try
-  {
-    p->sock->write(reply);
-  }
-  catch (exception&)
-  {
-  }
-}
-
-void MasterDBRMNode::doCommitted(ByteStream& msg, ThreadParams* p)
-{
-  ByteStream reply;
-  TxnID txnid;
-  uint8_t cmd, tmp;
-  uint32_t tmp32;
-
-  try
-  {
-    msg >> cmd;
-    msg >> tmp32;
-    txnid.id = tmp32;
-    msg >> tmp;
-    txnid.valid = (tmp != 0 ? true : false);
+      uint32_t sessionID;
+      uint8_t block, cmd, isDDL;
+      msg >> cmd;
+      msg >> sessionID;
+      msg >> block;
+      msg >> isDDL;
+      TxnID txnid = sm.newTxnID(sessionID, (block != 0), (isDDL != 0));
+      reply << (uint8_t)ERR_OK;
+      reply << (uint32_t)txnid.id;
+      reply << (uint8_t)txnid.valid;
 #ifdef BRM_VERBOSE
-    cerr << "doCommitted" << endl;
+      cerr << "newTxnID returning id=" << txnid.id << " valid=" << txnid.valid << endl;
 #endif
-    sm.committed(txnid);
-  }
-  catch (exception&)
-  {
-    reply << (uint8_t)ERR_FAILURE;
-
-    try
-    {
-      p->sock->write(reply);
     }
-    catch (...)
+    catch (exception&)
     {
+      reply.reset();
+      reply << (uint8_t)ERR_FAILURE;
     }
-
-    return;
   }
-
-  reply << (uint8_t)ERR_OK;
 
   try
   {
@@ -1615,15 +1699,56 @@ void MasterDBRMNode::doCommitted(ByteStream& msg, ThreadParams* p)
   }
 }
 
-void MasterDBRMNode::doRolledBack(ByteStream& msg, ThreadParams* p)
+void MasterDBRMNode::doCommitted(ByteStream& msg, ThreadParams* p)
 {
   ByteStream reply;
-  TxnID txnid;
-  uint8_t cmd, tmp;
-  uint32_t tmp32;
+
+  std::unique_lock lk(jobsMutex);
+  try
+  {
+    TxnID txnid;
+    uint8_t cmd, tmp;
+    uint32_t tmp32;
+    msg >> cmd;
+    msg >> tmp32;
+    txnid.id = tmp32;
+    msg >> tmp;
+    txnid.valid = (tmp != 0 ? true : false);
+#ifdef BRM_VERBOSE
+    cerr << "doCommitted" << endl;
+#endif
+    sm.committed(txnid);
+    reply << (uint8_t)ERR_OK;
+  }
+  catch (exception&)
+  {
+    reply << (uint8_t)ERR_FAILURE;
+  }
 
   try
   {
+    p->sock->write(reply);
+  }
+  catch (...)
+  {
+  }
+
+  if (waitToFinishJobs && sm.getTxnCount() == 0)
+  {
+    jobsCond.notify_one();
+  }
+}
+
+void MasterDBRMNode::doRolledBack(ByteStream& msg, ThreadParams* p)
+{
+  ByteStream reply;
+
+  std::unique_lock lk(jobsMutex);
+  try
+  {
+    TxnID txnid;
+    uint8_t cmd, tmp;
+    uint32_t tmp32;
     msg >> cmd;
     msg >> tmp32;
     msg >> tmp;
@@ -1634,6 +1759,7 @@ void MasterDBRMNode::doRolledBack(ByteStream& msg, ThreadParams* p)
     cerr << "doRolledBack" << endl;
 #endif
     sm.rolledback(txnid);
+    reply << (uint8_t)ERR_OK;
   }
   catch (exception& ex)
   {
@@ -1642,19 +1768,7 @@ void MasterDBRMNode::doRolledBack(ByteStream& msg, ThreadParams* p)
     log(errStream.str());
 
     reply << (uint8_t)ERR_FAILURE;
-
-    try
-    {
-      p->sock->write(reply);
-    }
-    catch (...)
-    {
-    }
-
-    return;
   }
-
-  reply << (uint8_t)ERR_OK;
 
   try
   {
@@ -1662,6 +1776,11 @@ void MasterDBRMNode::doRolledBack(ByteStream& msg, ThreadParams* p)
   }
   catch (...)
   {
+  }
+
+  if (waitToFinishJobs && sm.getTxnCount() == 0)
+  {
+    jobsCond.notify_one();
   }
 }
 
@@ -1678,6 +1797,9 @@ void MasterDBRMNode::doGetTxnID(ByteStream& msg, ThreadParams* p)
     msg >> sid;
 
     txnid = sm.getTxnID(sid);
+    reply << (uint8_t)ERR_OK;
+    reply << (uint32_t)txnid.id;
+    reply << (uint8_t)txnid.valid;
 #ifdef BRM_VERBOSE
     cerr << "doGetTxnID returning id=" << txnid.id << " valid=" << txnid.valid << endl;
 #endif
@@ -1685,21 +1807,7 @@ void MasterDBRMNode::doGetTxnID(ByteStream& msg, ThreadParams* p)
   catch (exception&)
   {
     reply << (uint8_t)ERR_FAILURE;
-
-    try
-    {
-      p->sock->write(reply);
-    }
-    catch (...)
-    {
-    }
-
-    return;
   }
-
-  reply << (uint8_t)ERR_OK;
-  reply << (uint32_t)txnid.id;
-  reply << (uint8_t)txnid.valid;
 
   try
   {
@@ -1789,7 +1897,7 @@ void MasterDBRMNode::doGetUncommittedLbids(ByteStream& msg, ThreadParams* p)
     vss.release(VSS::READ);
     locked = false;
 
-    if (lbidList.size() > 0)
+    if (!lbidList.empty())
     {
       // Sort the vector.
       std::sort<vector<LBID_t>::iterator>(lbidList.begin(), lbidList.end());
@@ -1867,7 +1975,7 @@ void MasterDBRMNode::doGetUncommittedLbids(ByteStream& msg, ThreadParams* p)
 
     return;
   }
-  catch (exception& e)
+  catch (exception&)
   {
     if (locked)
       vss.release(VSS::READ);
@@ -2487,7 +2595,7 @@ void MasterDBRMNode::doChangeTableLockOwner(ByteStream& msg, ThreadParams* p)
       goto write;
     }
 
-    namelen = tli.ownerName.find_first_of(" ");
+    namelen = tli.ownerName.find_first_of(' ');
 
     if (namelen == string::npos)
       processName = tli.ownerName;
@@ -2496,11 +2604,7 @@ void MasterDBRMNode::doChangeTableLockOwner(ByteStream& msg, ThreadParams* p)
 
     workerNodeCmd << (uint8_t)OWNER_CHECK << processName << tli.ownerPID;
     bool readErrFlag;
-    {
-      boost::mutex::scoped_lock lk(slaveLock);
-      distribute(&workerNodeCmd);
-      err = gatherResponses(OWNER_CHECK, workerNodeCmd.length(), &responses, readErrFlag);
-    }
+    err = askWorkersOwnerCheck(workerNodeCmd, &responses, readErrFlag);
 
     if ((err != ERR_OK) || (readErrFlag))
     {
@@ -2513,11 +2617,11 @@ void MasterDBRMNode::doChangeTableLockOwner(ByteStream& msg, ThreadParams* p)
     for (uint32_t i = 0; i < responses.size(); i++)
     {
       /* Parse msg from worker node */
-      uint8_t ret;
+      uint8_t r;
       idbassert(responses[i]->length() == 1);
-      *(responses[i]) >> ret;
+      *(responses[i]) >> r;
 
-      if (ret == 1)
+      if (r == 1)
         exists = true;
 
       delete responses[i];
@@ -2525,7 +2629,7 @@ void MasterDBRMNode::doChangeTableLockOwner(ByteStream& msg, ThreadParams* p)
 
     if (exists)
     {
-      reply << (uint8_t)ERR_OK << (uint8_t) false;
+      reply << (uint8_t)ERR_OK << (uint8_t)false;
       goto write;
     }
 
@@ -2677,7 +2781,7 @@ void MasterDBRMNode::doOwnerCheck(ByteStream& msg, ThreadParams* p)
       goto write;
     }
 
-    namelen = tli.ownerName.find_first_of(" ");
+    namelen = tli.ownerName.find_first_of(' ');
 
     if (namelen == string::npos)
       processName = tli.ownerName;
@@ -2686,11 +2790,7 @@ void MasterDBRMNode::doOwnerCheck(ByteStream& msg, ThreadParams* p)
 
     workerNodeCmd << (uint8_t)OWNER_CHECK << processName << tli.ownerPID;
     bool readErrFlag;
-    {
-      boost::mutex::scoped_lock lk(slaveLock);
-      distribute(&workerNodeCmd);
-      err = gatherResponses(OWNER_CHECK, workerNodeCmd.length(), &responses, readErrFlag);
-    }
+    err = askWorkersOwnerCheck(workerNodeCmd, &responses, readErrFlag);
 
     if ((err != ERR_OK) || (readErrFlag))
     {
@@ -2703,11 +2803,11 @@ void MasterDBRMNode::doOwnerCheck(ByteStream& msg, ThreadParams* p)
     for (uint32_t i = 0; i < responses.size(); i++)
     {
       /* Parse msg from worker node */
-      uint8_t ret;
+      uint8_t r;
       idbassert(responses[i]->length() == 1);
-      *(responses[i]) >> ret;
+      *(responses[i]) >> r;
 
-      if (ret == 1)
+      if (r == 1)
         exists = true;
 
       delete responses[i];
@@ -2952,8 +3052,6 @@ void MasterDBRMNode::MsgProcessor::operator()()
   m->runners--;
 }
 
-MasterDBRMNode::MsgProcessor::~MsgProcessor()
-{
-}
+MasterDBRMNode::MsgProcessor::~MsgProcessor() = default;
 
 }  // namespace BRM

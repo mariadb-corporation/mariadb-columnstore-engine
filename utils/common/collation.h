@@ -107,16 +107,45 @@ namespace datatypes
 {
 class MariaDBHasher
 {
+#ifdef MY_HASH_ADD_MARIADB
+  /*
+    Server 12.3+ (MDEV-9826): hash state is accumulated in a my_hasher_st
+    object passed to hash_sort().
+  */
+  my_hasher_st mHasher;
+#else
   ulong mPart1;
   ulong mPart2;
+#endif
 
  public:
+#ifdef MY_HASH_ADD_MARIADB
+  MariaDBHasher() : mHasher(my_hasher_mysql5x())
+  {
+  }
+#else
   MariaDBHasher() : mPart1(1), mPart2(4)
   {
   }
+#endif
   MariaDBHasher& add(CHARSET_INFO* cs, const char* str, size_t length)
   {
+    // Hashing an empty string is a no-op in every MariaDB collation
+    // (skip_trailing_space/my_hash_sort_* return immediately when len==0).
+    // Avoid calling hash_sort() with a NULL pointer: MariaDB computes
+    // `ptr + len` before checking, which is UB ("applying zero offset to
+    // null pointer"), and MDEV-35620 hardened skip_trailing_space() with
+    // DBUG_ASSERT(ptr), which then fires in debug builds.  Columnstore's
+    // utils::ConstString explicitly documents that its internal pointer
+    // can be NULL (e.g. for NULL string columns in a rowgroup::Row), so
+    // just short-circuit here.
+    if (length == 0)
+      return *this;
+#ifdef MY_HASH_ADD_MARIADB
+    cs->hash_sort(&mHasher, (const uchar*)str, length);
+#else
     cs->hash_sort((const uchar*)str, length, &mPart1, &mPart2);
+#endif
     return *this;
   }
   MariaDBHasher& add(CHARSET_INFO* cs, const utils::ConstString& str)
@@ -125,7 +154,11 @@ class MariaDBHasher
   }
   uint32_t finalize() const
   {
+#ifdef MY_HASH_ADD_MARIADB
+    return (uint32_t)mHasher.m_nr1;
+#else
     return (uint32_t)mPart1;
+#endif
   }
 };
 

@@ -77,6 +77,15 @@ pthread_mutex_t mcs_mutex;
 #endif
 #define DEBUG_RETURN return
 
+bool isEnterprise()
+{
+#ifdef COLUMNSTORE_COMPILED_WITH_ENTERPRISE
+  return true;
+#else
+  return false;
+#endif
+}
+
 /**
   @brief
   Function we use in the creation of our hash to get key.
@@ -250,7 +259,13 @@ int ha_mcs::open(const char* name, int mode, uint32_t test_if_locked)
   //   CREATE TABLE t1 (a int, b int) engine=columnstore;
   //   PREPARE stmt1 FROM "SELECT * FROM t1";
   //   EXECUTE stmt1;
-  if (isPS)
+  // MCOL-4868 For UPDATE/DELETE, mutate_optimizer_flags must be called early
+  // (during open, before prepare_inner/JOIN::prepare) so that
+  // check_and_do_in_subquery_rewrites sees the correct optimizer flags
+  // (e.g., semijoin=OFF). Without this, IN subqueries are registered as
+  // semijoin candidates instead of being transformed via select_transformer,
+  // leaving Item_in_subselect unwrapped and causing ExeMgr Error 999.
+  if (isPS || ha_mcs_common::isUpdateOrDeleteStatement(current_thd->lex->sql_command))
     mutate_optimizer_flags(current_thd);
 
   int rc;
@@ -272,8 +287,17 @@ int ha_mcs::discover_check_version()
   bool isPS = current_thd->stmt_arena &&
               (current_thd->stmt_arena->is_stmt_prepare() || current_thd->stmt_arena->is_stmt_execute());
 
-  if (isPS)
+  if (isPS || ha_mcs_common::isUpdateOrDeleteStatement(current_thd->lex->sql_command))
+  {
+    // MCOL-4868 For UPDATE/DELETE with subqueries (and for prepared statements),
+    // we need to mutate optimizer flags to disable semijoin and enable
+    // materialization. This ensures:
+    // 1. Item_in_subselect is properly wrapped with Item_in_optimizer via
+    //    check_and_do_in_subquery_rewrites() -> select_transformer().
+    // 2. The subquery uses MATERIALIZATION strategy which works correctly
+    //    with Columnstore's cross-engine join execution.
     mutate_optimizer_flags(current_thd);
+  }
 
   return 0;
 }
@@ -1866,7 +1890,7 @@ static int columnstore_init_func(void* p)
   mcs_hton->create_unit = create_columnstore_unit_handler;
   mcs_hton->db_type = DB_TYPE_AUTOASSIGN;
 
-  if (get_innodb_queries_uses_mcs())
+  if (isEnterprise() && get_innodb_queries_uses_mcs())
   {
     std::cerr << "Columnstore: innodb_queries_uses_mcs is set, redirecting all InnoDB queries to Columnstore."
               << std::endl;
@@ -1881,6 +1905,13 @@ static int columnstore_init_func(void* p)
     }
     innodb_hton->create_select = create_columnstore_select_handler;
     innodb_hton->create_unit = create_columnstore_unit_handler;
+
+    // ha_resolve_by_name() returns a ref-counted plugin_ref; we only need
+    // the hton pointer from it, so release the reference right away.  Not
+    // releasing it shows up as a 32-byte leak under safemalloc in debug
+    // builds (see sql/sql_plugin.cc:intern_plugin_lock allocation).
+    plugin_unlock(0, plugin_innodb);
+    plugin_innodb = nullptr;
   }
 
 #ifdef HAVE_PSI_INTERFACE
@@ -1939,6 +1970,11 @@ maria_declare_plugin(columnstore){
     {MYSQL_INFORMATION_SCHEMA_PLUGIN, &is_columnstore_plugin_version, "COLUMNSTORE_TABLES",
      "MariaDB Corporation", "An information schema plugin to list ColumnStore tables", PLUGIN_LICENSE_GPL,
      is_columnstore_tables_plugin_init,
+     // is_columnstore_tables_plugin_deinit,
+     NULL, MCSVERSIONHEX, NULL, NULL, PLUGIN_COLUMNSTORE_VERSION, COLUMNSTORE_MATURITY},
+    {MYSQL_INFORMATION_SCHEMA_PLUGIN, &is_columnstore_plugin_version, "COLUMNSTORE_PARTITIONS",
+     "MariaDB Corporation", "An information schema plugin to list ColumnStore partitions", PLUGIN_LICENSE_GPL,
+     is_columnstore_partitions_plugin_init,
      // is_columnstore_tables_plugin_deinit,
      NULL, MCSVERSIONHEX, NULL, NULL, PLUGIN_COLUMNSTORE_VERSION, COLUMNSTORE_MATURITY},
     {MYSQL_INFORMATION_SCHEMA_PLUGIN, &is_columnstore_plugin_version, "COLUMNSTORE_FILES",

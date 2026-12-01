@@ -353,7 +353,7 @@ void TupleHashJoinStep::outOfMemoryHandler(std::shared_ptr<joiner::TupleJoiner> 
     return;
   if (!allowDJS || isDML || (fSessionId & 0x80000000) || (tableOid() < 3000 && tableOid() >= 1000))
   {
-    joinIsTooBig = true;
+    joinIsTooBig.store(true, std::memory_order_relaxed);
     ostringstream oss;
     oss << "(" << __LINE__ << ") " << logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_JOIN_TOO_BIG);
     fLogger->logMessage(logging::LOG_TYPE_INFO, oss.str());
@@ -365,7 +365,6 @@ void TupleHashJoinStep::outOfMemoryHandler(std::shared_ptr<joiner::TupleJoiner> 
   else if (allowDJS)
   {
     joiner->setConvertToDiskJoin();
-    // TODO RGData that triggers this path is lost. Need to store it to pass it future.
   }
 }
 
@@ -386,18 +385,35 @@ void TupleHashJoinStep::smallRunnerFcn(uint32_t index, uint threadID, uint64_t* 
   smallRG = smallRGs[index];
 
   smallRG.initRow(&r);
+
   try
   {
     // Very unfortunate choice for the type b/c of RM::getMemory type.
     ssize_t rgSize;
     bool gotMem;
-    goto next;
-    // TODO need to quit this loop early of on-disk flag is set by any of the small size threads.
     while (more && !cancelled())
     {
+      if (joinIsTooBig.load())
+      {
+        // convert joiner to disk-join if on-disk flag is set by any of
+        // the small size threads.
+        return outOfMemoryHandler(joiner);
+      }
+
+      dlMutex.lock();
+      more = smallDL->next(smallIt, &oneRG);
+      dlMutex.unlock();
+
+      if (!more)
+      {
+        break;
+      }
+
       smallRG.setData(&oneRG);
       if (smallRG.getRowCount() == 0)
-        goto next;
+      {
+        continue;
+      }
 
       // TupleHJ owns the row memory
       utils::getSpinlock(rgdLock);
@@ -405,22 +421,11 @@ void TupleHashJoinStep::smallRunnerFcn(uint32_t index, uint threadID, uint64_t* 
       utils::releaseSpinlock(rgdLock);
 
       rgSize = smallRG.getSizeWithStrings();
-      gotMem = resourceManager->getMemory(rgSize, sessionMemLimit, true);
-      if (gotMem)
-      {
-        atomicops::atomicAdd(&memUsedByEachJoin[index], rgSize);
-      }
-      else
-      {
-        /*  Mem went over the limit.
-            If DML or a syscat query, abort.
-            if disk join is enabled, use it.
-            else abort.
-        */
-        return outOfMemoryHandler(joiner);
-      }
+      gotMem = resourceManager->getMemoryForce(rgSize, sessionMemLimit);
+      atomicops::atomicAdd(&memUsedByEachJoin[index], rgSize);
       joiner->insertRGData(smallRG, threadID);
-      if (!joiner->inUM() && (memUsedByEachJoin[index] > pmMemLimit))
+
+      if (!joiner->inUM() && memUsedByEachJoin[index] > pmMemLimit)
       {
         joiner->setInUM(rgData[index]);
 
@@ -430,10 +435,15 @@ void TupleHashJoinStep::smallRunnerFcn(uint32_t index, uint threadID, uint64_t* 
               jobstepThreadPool.invoke([this, i, index, jobs] { this->smallRunnerFcn(index, i, jobs); });
         }
       }
-    next:
-      dlMutex.lock();
-      more = smallDL->next(smallIt, &oneRG);
-      dlMutex.unlock();
+
+      if (!gotMem || resourceManager->availableMemory(sessionMemLimit) < allocators::MemoryLimitLowerBound) {
+        /*  Mem went over the limit.
+            If DML or a syscat query, abort.
+            if disk join is enabled, use it.
+            else abort.
+        */
+        return outOfMemoryHandler(joiner);
+      }
     }
   }
   catch (std::bad_alloc& exc)
@@ -446,6 +456,12 @@ void TupleHashJoinStep::smallRunnerFcn(uint32_t index, uint threadID, uint64_t* 
                     "TupleHashJoinStep::smallRunnerFcn()");
     status(logging::ERR_EXEMGR_MALFUNCTION);
   }
+  // joiners[index] is populated with a new TupleJoiner before
+  // smallRunnerFcn() is launched, so `joiner` is never empty here, and inUM() only reads an
+  // enum. Because smallRunnerFcn() is dispatched indirectly through a thread pool rather than
+  // called directly, Infer analyzes it in isolation, cannot see that joiners[index] was already
+  // populated, and assumes it might be empty.
+  // @infer-ignore OPTIONAL_EMPTY_ACCESS
   if (!joiner->inUM())
     joiner->setInPM();
 }
@@ -675,7 +691,7 @@ void TupleHashJoinStep::hjRunner()
     errorMessage("too many threads");
     status(logging::threadResourceErr);
     errorLogging(emsg, logging::threadResourceErr);
-    fDie = true;
+    fDie.store(true, std::memory_order_relaxed);
     deliverMutex.unlock();
   }
 
@@ -694,7 +710,7 @@ void TupleHashJoinStep::hjRunner()
      and draining the corresponding inputs & telling downstream EOF?  todo, think about it */
   if (!djsJoiners.empty())
   {
-    joinIsTooBig = false;
+    joinIsTooBig.store(false, std::memory_order_relaxed);
 
     if (!cancelled())
       fLogger->logMessage(logging::LOG_TYPE_INFO, logging::INFO_SWITCHING_TO_DJS);
@@ -815,7 +831,7 @@ void TupleHashJoinStep::hjRunner()
 
   if (cancelled())
   {
-    if (joinIsTooBig && !status())
+    if (joinIsTooBig.load() && !status())
     {
       ostringstream oss;
       oss << "(" << __LINE__ << ") "
@@ -1940,7 +1956,7 @@ void TupleHashJoinStep::segregateJoiners()
   {
     if (anyTooLarge)
     {
-      joinIsTooBig = true;
+      joinIsTooBig.store(true, std::memory_order_relaxed);
       abort();
     }
 
@@ -1968,7 +1984,7 @@ void TupleHashJoinStep::segregateJoiners()
   {
     if (anyTooLarge)
     {
-      joinIsTooBig = true;
+      joinIsTooBig.store(true, std::memory_order_relaxed);
 
       for (i = 0; i < smallSideCount; i++)
       {
@@ -1988,7 +2004,7 @@ void TupleHashJoinStep::segregateJoiners()
   {
     for (i = 0; i < smallSideCount; ++i)
     {
-      joinIsTooBig = true;
+      joinIsTooBig.store(true, std::memory_order_relaxed);
       joiners[i]->setConvertToDiskJoin();
       djsJoiners.push_back(joiners[i]);
       djsJoinerMap.push_back(i);
@@ -2008,7 +2024,7 @@ void TupleHashJoinStep::segregateJoiners()
           tbpsJoiners.push_back(joiners[i]);
         else
         {
-          joinIsTooBig = true;
+          joinIsTooBig.store(true, std::memory_order_relaxed);
           joiners[i]->setConvertToDiskJoin();
           djsJoiners.push_back(joiners[i]);
           djsJoinerMap.push_back(i);
@@ -2027,7 +2043,7 @@ void TupleHashJoinStep::segregateJoiners()
 
       for (; i < smallSideCount; i++)
       {
-        joinIsTooBig = true;
+        joinIsTooBig.store(true, std::memory_order_relaxed);
         joiners[i]->setConvertToDiskJoin();
         djsJoiners.push_back(joiners[i]);
         djsJoinerMap.push_back(i);
@@ -2043,7 +2059,10 @@ void TupleHashJoinStep::abort()
 
   // To prevent potential endless loop in bucketsToTables()
   for (auto& joiner : joiners)
-    joiner->abort();
+  {
+    if (joiner)
+      joiner->abort();
+  }
 
   if (djs.size())
   {

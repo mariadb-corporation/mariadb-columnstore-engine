@@ -39,24 +39,25 @@ class Stats
   Stats(const char* name);
   virtual ~Stats();
 
+  Stats(const Stats& rhs) = delete;
+  Stats& operator=(const Stats& rhs) = delete;
+
   void touchedLBID(uint64_t lbid, pthread_t thdid, uint32_t session = 0);
   void markEvent(const uint64_t lbid, const pthread_t thdid, const uint32_t session, const char event);
 
   inline BRM::OID_t lbid2oid(uint64_t lbid)
   {
-    BRM::OID_t oid;
-    uint16_t dbroot;
-    uint32_t partNum;
-    uint16_t segNum;
-    uint32_t fbo;
+    BRM::OID_t oid = 0;
+    uint16_t dbroot = 0;
+    uint32_t partNum = 0;
+    uint16_t segNum = 0;
+    uint32_t fbo = 0;
     brm.lookupLocal(lbid, 0, false, oid, dbroot, partNum, segNum, fbo);
     return oid;
   }
 
  private:
-  Stats(const Stats& rhs);
-  Stats& operator=(const Stats& rhs);
-
+  void initMonitorIfNeeded();
   boost::thread* fMonitorp;
   BRM::DBRM brm;
   // ostringstream fName;

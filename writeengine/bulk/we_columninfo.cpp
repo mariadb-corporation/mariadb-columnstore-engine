@@ -152,7 +152,7 @@ ColumnInfo::ColumnInfo(Log* logger, int idIn, const JobColumn& columnIn, DBRootE
  , fMaxNumRowsPerSegFile(0)
  , fStore(0)
  , fAutoIncLastValue(0)
- , fSaturatedRowCnt(0)
+ , fSaturatedRowCnt{0}
  , fpTableInfo(pTableInfo)
  , fAutoIncMgr(0)
  , fDbRootExtTrk(pDBRootExtTrk)
@@ -229,6 +229,15 @@ ColumnInfo::ColumnInfo(Log* logger, int idIn, const JobColumn& columnIn, DBRootE
 ColumnInfo::~ColumnInfo()
 {
   clearMemory();
+
+  // If the job aborted before the normal completion path closed the column
+  // segment file, close (and delete) it here; otherwise the IDBDataFile
+  // object leaks along with its descriptor. Deliberately the base-class
+  // close: with abort semantics we only want to release the file, without
+  // the flush/finalization the compressed override performs, and unlike the
+  // dictionary store below this does not touch the extent map, so it is
+  // safe in the destructor.
+  ColumnInfo::closeColumnFile(false, true);
 
   // Closing dictionary file also updates the extent map; which we
   // don't want to do if we are aborting the job.  Besides, the
@@ -599,7 +608,7 @@ int ColumnInfo::extendColumnNewExtent(bool saveLBIDForCP, uint16_t dbRootNew, ui
   std::string segFileNew;
 
   uint16_t segmentNew = 0;
-  BRM::LBID_t startLbid;
+  BRM::LBID_t startLbid = 0;
 
   char hdr[compress::CompressInterface::HDR_BUF_LEN * 2];
 

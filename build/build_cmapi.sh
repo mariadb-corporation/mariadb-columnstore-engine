@@ -8,9 +8,9 @@ set -eo pipefail
 
 SCRIPT_LOCATION=$(dirname "$0")
 COLUMNSTORE_SOURCE_PATH=$(realpath "$SCRIPT_LOCATION"/../)
-MDB_SOURCE_PATH=$(realpath "$SCRIPT_LOCATION"/../../../..)
 
 source "$SCRIPT_LOCATION"/utils.sh
+source "$SCRIPT_LOCATION"/cmapi_python_release.sh
 
 optparse.define short=d long=distro desc="distro" variable=OS
 source $(optparse.build)
@@ -55,18 +55,21 @@ install_deps() {
 
   cd "$COLUMNSTORE_SOURCE_PATH"/cmapi
 
-  if is_rocky_version $OS 9; then
+  DISTRO_FAMILY=$(get_distro_family $OS)
+  DISTRO_MAJOR=$(get_distro_major $OS)
+
+  # Rocky 9 ships redhat-lsb-core only in the `devel` repo, which is disabled by default.
+  if [[ "$DISTRO_FAMILY" == "rocky" && "$DISTRO_MAJOR" == "9" ]]; then
     retry_eval 5 "dnf install -q -y libxcrypt-compat yum-utils"
-    retry_eval 5 "dnf config-manager --set-enabled devel && dnf update -q -y" #to make redhat-lsb-core available for rocky 9
+    retry_eval 5 "dnf config-manager --set-enabled devel && dnf update -q -y"
   fi
 
-  #no redhat-lsb-release for rockylinux >=10
-  if is_rocky_version $OS && ! is_rocky_version_ge $OS 10; then
+  # redhat-lsb-core is only available on RHEL-compatible distros < 10.
+  if is_rhel_compatible $OS && ! is_rhel_compatible_ge $OS 10; then
     retry_eval 5 "dnf update -q -y && dnf install -q -y redhat-lsb-core"
   fi
 
-
-  if is_rocky_version_ge $OS 10; then
+  if is_rhel_compatible_ge $OS 10; then
     retry_eval 5 "dnf update -q -y && dnf install -q -y libxcrypt-compat"
   fi
 
@@ -76,17 +79,17 @@ install_deps() {
     retry_eval 5 "apt-get update -qq -o Dpkg::Use-Pty=0 && apt-get install -qq -o Dpkg::Use-Pty=0 wget zstd findutils gcc cmake make dpkg-dev lsb-release"
   fi
 
-  if [ "$(arch)" == "x86_64" ]; then
-    PYTHON_URL="https://github.com/indygreg/python-build-standalone/releases/download/20220802/cpython-3.9.13+20220802-x86_64_v2-unknown-linux-gnu-pgo+lto-full.tar.zst"
-  elif [[ "$(arch)" == "arm64" || "$(arch)" == "aarch64" ]]; then
-    PYTHON_URL="https://github.com/indygreg/python-build-standalone/releases/download/20220802/cpython-3.9.13+20220802-aarch64-unknown-linux-gnu-noopt-full.tar.zst"
-  else
-    echo "Unsupported architecture: $(arch)"
-    exit 1
-  fi
+  cmapi_python_release_for_arch
+  PYTHON_URL="$PBS_URL"
+  PYTHON_SHA="$PBS_SHA"
+  PYTHON_FILE="${PYTHON_URL##*/}"
 
   rm -rf python pp
-  wget -qO- "$PYTHON_URL" | tar --use-compress-program=unzstd -xf - -C ./
+  wget -q "$PYTHON_URL" -O "${PYTHON_FILE}" || { echo "Download failed"; exit 1; }
+  echo "Checking sha256"
+  echo "${PYTHON_SHA}  ${PYTHON_FILE}" | sha256sum -c || { echo "Sha256 does not match, exiting"; exit 1; }
+  tar --use-compress-program=unzstd -xf "${PYTHON_FILE}" -C ./
+  rm "${PYTHON_FILE}"
 
   mv python pp
   mv pp/install python
@@ -100,7 +103,7 @@ build_cmapi() {
   cd "$COLUMNSTORE_SOURCE_PATH"/cmapi
   ./cleanup.sh
   CMAPI_GIT_REVISION_ARG="$(get_cmapi_git_revision)"
-  cmake -D"${PKG_FORMAT^^}"=1 -DSERVER_DIR="$MDB_SOURCE_PATH" -DCMAPI_GIT_REVISION="$CMAPI_GIT_REVISION_ARG" . && make package
+  cmake -D"${PKG_FORMAT^^}"=1 -DCMAPI_GIT_REVISION="$CMAPI_GIT_REVISION_ARG" . && make package
 }
 install_deps
 build_cmapi

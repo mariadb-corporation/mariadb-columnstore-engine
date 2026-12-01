@@ -244,7 +244,7 @@ void wideDecimalOrLongDouble(const uint64_t colProj, const CalpontSystemCatalog:
   else if (datatypes::hasUnderlyingWideDecimalForSumAndAvg(type))
   {
     typeAgg.push_back(CalpontSystemCatalog::DECIMAL);
-    scaleAgg.push_back(0);
+    scaleAgg.push_back(datatypes::isDecimal(type) ? scaleProj[colProj] : 0);
     precisionAgg.push_back(datatypes::INT128MAXPRECISION);
     widthAgg.push_back(datatypes::MAXDECIMALWIDTH);
   }
@@ -994,6 +994,7 @@ void TupleAggregateStep::prep1PhaseAggregate(JobInfo& jobInfo, vector<RowGroup>&
 
   // collect the projected column info, prepare for aggregation
   vector<uint32_t> width;
+  width.reserve(keysProj.size());
   map<uint32_t, int> projColPosMap;
 
   for (uint64_t i = 0; i < keysProj.size(); i++)
@@ -1004,6 +1005,7 @@ void TupleAggregateStep::prep1PhaseAggregate(JobInfo& jobInfo, vector<RowGroup>&
 
   // for groupby column
   map<uint32_t, int> groupbyMap;
+  groupBy.reserve(jobInfo.groupByColVec.size() + jobInfo.distinctColVec.size());
 
   for (uint64_t i = 0; i < jobInfo.groupByColVec.size(); i++)
   {
@@ -1029,6 +1031,16 @@ void TupleAggregateStep::prep1PhaseAggregate(JobInfo& jobInfo, vector<RowGroup>&
   // populate the aggregate rowgroup
   AGG_MAP aggFuncMap;
   uint64_t outIdx = 0;
+
+  // Reserve space for all aggregate vectors
+  oidsAgg.reserve(returnedColVec.size());
+  keysAgg.reserve(returnedColVec.size());
+  scaleAgg.reserve(returnedColVec.size());
+  precisionAgg.reserve(returnedColVec.size());
+  typeAgg.reserve(returnedColVec.size());
+  csNumAgg.reserve(returnedColVec.size());
+  widthAgg.reserve(returnedColVec.size());
+  functionVec.reserve(returnedColVec.size());
 
   for (uint64_t i = 0; i < returnedColVec.size(); i++)
   {
@@ -1251,23 +1263,6 @@ void TupleAggregateStep::prep1PhaseAggregate(JobInfo& jobInfo, vector<RowGroup>&
         /* fall through */
       case ROWAGG_SUM:
       {
-        if (typeProj[colProj] == CalpontSystemCatalog::CHAR ||
-            typeProj[colProj] == CalpontSystemCatalog::VARCHAR ||
-            typeProj[colProj] == CalpontSystemCatalog::BLOB ||
-            typeProj[colProj] == CalpontSystemCatalog::TEXT ||
-            typeProj[colProj] == CalpontSystemCatalog::DATE ||
-            typeProj[colProj] == CalpontSystemCatalog::DATETIME ||
-            typeProj[colProj] == CalpontSystemCatalog::TIMESTAMP ||
-            typeProj[colProj] == CalpontSystemCatalog::TIME)
-        {
-          Message::Args args;
-          args.add("sum/average");
-          args.add(colTypeIdString(typeProj[colProj]));
-          string emsg = IDBErrorInfo::instance()->errorMsg(ERR_AGGREGATE_TYPE_NOT_SUPPORT, args);
-          cerr << "prep1PhaseAggregate: " << emsg << endl;
-          throw IDBExcept(emsg, ERR_AGGREGATE_TYPE_NOT_SUPPORT);
-        }
-
         wideDecimalOrLongDouble(colProj, typeProj[colProj], precisionProj, scaleProj, width, typeAgg,
                                 scaleAgg, precisionAgg, widthAgg);
 
@@ -1454,7 +1449,6 @@ void TupleAggregateStep::prep1PhaseAggregate(JobInfo& jobInfo, vector<RowGroup>&
       keysAgg.push_back(keysProj[j]);
       scaleAgg.push_back(0);
       precisionAgg.push_back(0);
-      precisionAgg.push_back(0);
       typeAgg.push_back(CalpontSystemCatalog::UBIGINT);
       csNumAgg.push_back(8);
       widthAgg.push_back(bigUintWidth);
@@ -1519,6 +1513,7 @@ void TupleAggregateStep::prep1PhaseDistinctAggregate(JobInfo& jobInfo, vector<Ro
   // check if there are any aggregate columns
   vector<pair<uint32_t, int>> aggColVec;
   vector<std::pair<uint32_t, int>>& returnedColVec = jobInfo.returnedColVec;
+  aggColVec.reserve(returnedColVec.size());
 
   for (uint64_t i = 0; i < returnedColVec.size(); i++)
   {
@@ -1566,6 +1561,7 @@ void TupleAggregateStep::prep1PhaseDistinctAggregate(JobInfo& jobInfo, vector<Ro
 
   // collect the projected column info, prepare for aggregation
   vector<uint32_t> width;
+  width.reserve(keysProj.size());
   for (uint64_t i = 0; i < keysProj.size(); i++)
   {
     width.push_back(projRG.getColumnWidth(i));
@@ -1580,6 +1576,7 @@ void TupleAggregateStep::prep1PhaseDistinctAggregate(JobInfo& jobInfo, vector<Ro
     // collect the projected column info, prepare for aggregation
     map<uint32_t, int> projColPosMap;
 
+    widthProj.reserve(keysProj.size());
     for (uint64_t i = 0; i < keysProj.size(); i++)
     {
       projColPosMap.insert(make_pair(keysProj[i], i));
@@ -1588,6 +1585,28 @@ void TupleAggregateStep::prep1PhaseDistinctAggregate(JobInfo& jobInfo, vector<Ro
 
     // column index for aggregate rowgroup
     uint64_t colAgg = 0;
+
+    // Reserve space for all aggregate vectors
+    size_t reserveSize = returnedColVec.size();
+    oidsAgg.reserve(reserveSize);
+    keysAgg.reserve(reserveSize);
+    scaleAgg.reserve(reserveSize);
+    precisionAgg.reserve(reserveSize);
+    typeAgg.reserve(reserveSize);
+    csNumAgg.reserve(reserveSize);
+    widthAgg.reserve(reserveSize);
+    oidsAggDist.reserve(reserveSize);
+    keysAggDist.reserve(reserveSize);
+    scaleAggDist.reserve(reserveSize);
+    precisionAggDist.reserve(reserveSize);
+    typeAggDist.reserve(reserveSize);
+    csNumAggDist.reserve(reserveSize);
+    widthAggDist.reserve(reserveSize);
+    groupBy.reserve(jobInfo.groupByColVec.size() + jobInfo.distinctColVec.size());
+    groupByNoDist.reserve(jobInfo.groupByColVec.size());
+    functionVec1.reserve(reserveSize);
+    functionVec2.reserve(reserveSize);
+    functionNoDistVec.reserve(reserveSize);
 
     // for groupby column
     for (uint64_t i = 0; i < jobInfo.groupByColVec.size(); i++)
@@ -1813,23 +1832,6 @@ void TupleAggregateStep::prep1PhaseDistinctAggregate(JobInfo& jobInfo, vector<Ro
         case ROWAGG_SUM:
         case ROWAGG_AVG:
         {
-          if (typeProj[colProj] == CalpontSystemCatalog::CHAR ||
-              typeProj[colProj] == CalpontSystemCatalog::VARCHAR ||
-              typeProj[colProj] == CalpontSystemCatalog::BLOB ||
-              typeProj[colProj] == CalpontSystemCatalog::TEXT ||
-              typeProj[colProj] == CalpontSystemCatalog::DATE ||
-              typeProj[colProj] == CalpontSystemCatalog::DATETIME ||
-              typeProj[colProj] == CalpontSystemCatalog::TIMESTAMP ||
-              typeProj[colProj] == CalpontSystemCatalog::TIME)
-          {
-            Message::Args args;
-            args.add("sum/average");
-            args.add(colTypeIdString(typeProj[colProj]));
-            string emsg = IDBErrorInfo::instance()->errorMsg(ERR_AGGREGATE_TYPE_NOT_SUPPORT, args);
-            cerr << "prep1PhaseDistinctAggregate: " << emsg << endl;
-            throw IDBExcept(emsg, ERR_AGGREGATE_TYPE_NOT_SUPPORT);
-          }
-
           oidsAgg.push_back(oidsProj[colProj]);
           keysAgg.push_back(aggKey);
           csNumAgg.push_back(8);
@@ -2160,23 +2162,6 @@ void TupleAggregateStep::prep1PhaseDistinctAggregate(JobInfo& jobInfo, vector<Ro
         case ROWAGG_DISTINCT_AVG:
         case ROWAGG_DISTINCT_SUM:
         {
-          if (typeAgg[colAgg] == CalpontSystemCatalog::CHAR ||
-              typeAgg[colAgg] == CalpontSystemCatalog::VARCHAR ||
-              typeAgg[colAgg] == CalpontSystemCatalog::BLOB ||
-              typeAgg[colAgg] == CalpontSystemCatalog::TEXT ||
-              typeAgg[colAgg] == CalpontSystemCatalog::DATE ||
-              typeAgg[colAgg] == CalpontSystemCatalog::DATETIME ||
-              typeAgg[colAgg] == CalpontSystemCatalog::TIMESTAMP ||
-              typeAgg[colAgg] == CalpontSystemCatalog::TIME)
-          {
-            Message::Args args;
-            args.add("sum/average");
-            args.add(colTypeIdString(typeAgg[colAgg]));
-            string emsg = IDBErrorInfo::instance()->errorMsg(ERR_AGGREGATE_TYPE_NOT_SUPPORT, args);
-            cerr << "prep1PhaseDistinctAggregate: " << emsg << endl;
-            throw IDBExcept(emsg, ERR_AGGREGATE_TYPE_NOT_SUPPORT);
-          }
-
           oidsAggDist.push_back(oidsAgg[colAgg]);
           keysAggDist.push_back(retKey);
           wideDecimalOrLongDouble(colAgg, typeAgg[colAgg], precisionAgg, scaleAgg, widthAgg, typeAggDist,
@@ -2919,6 +2904,7 @@ void TupleAggregateStep::prep2PhasesAggregate(JobInfo& jobInfo, vector<RowGroup>
   vector<pair<uint32_t, int>> aggColVec;
   set<uint32_t> avgSet;
   vector<std::pair<uint32_t, int>>& returnedColVec = jobInfo.returnedColVec;
+  aggColVec.reserve(returnedColVec.size());
   // For UDAF
   uint32_t projColsUDAFIdx = 0;
   uint32_t udafcParamIdx = 0;
@@ -2977,6 +2963,7 @@ void TupleAggregateStep::prep2PhasesAggregate(JobInfo& jobInfo, vector<RowGroup>
     // project only unique oids, but they may be repeated in aggregation
     // collect the projected column info, prepare for aggregation
     vector<uint32_t> width;
+    width.reserve(keysProj.size());
     map<uint32_t, int> projColPosMap;
 
     for (uint64_t i = 0; i < keysProj.size(); i++)
@@ -2987,6 +2974,18 @@ void TupleAggregateStep::prep2PhasesAggregate(JobInfo& jobInfo, vector<RowGroup>
 
     // column index for PM aggregate rowgroup
     uint64_t colAggPm = 0;
+
+    // Reserve space for PM aggregate vectors
+    size_t reserveSize = returnedColVec.size() + jobInfo.groupByColVec.size();
+    oidsAggPm.reserve(reserveSize);
+    keysAggPm.reserve(reserveSize);
+    scaleAggPm.reserve(reserveSize);
+    precisionAggPm.reserve(reserveSize);
+    typeAggPm.reserve(reserveSize);
+    csNumAggPm.reserve(reserveSize);
+    widthAggPm.reserve(reserveSize);
+    groupByPm.reserve(jobInfo.groupByColVec.size());
+    functionVecPm.reserve(reserveSize);
 
     // for groupby column
     for (uint64_t i = 0; i < jobInfo.groupByColVec.size(); i++)
@@ -3176,23 +3175,6 @@ void TupleAggregateStep::prep2PhasesAggregate(JobInfo& jobInfo, vector<RowGroup>
         case ROWAGG_SUM:
         case ROWAGG_AVG:
         {
-          if (typeProj[colProj] == CalpontSystemCatalog::CHAR ||
-              typeProj[colProj] == CalpontSystemCatalog::VARCHAR ||
-              typeProj[colProj] == CalpontSystemCatalog::BLOB ||
-              typeProj[colProj] == CalpontSystemCatalog::TEXT ||
-              typeProj[colProj] == CalpontSystemCatalog::DATE ||
-              typeProj[colProj] == CalpontSystemCatalog::DATETIME ||
-              typeProj[colProj] == CalpontSystemCatalog::TIMESTAMP ||
-              typeProj[colProj] == CalpontSystemCatalog::TIME)
-          {
-            Message::Args args;
-            args.add("sum/average");
-            args.add(colTypeIdString(typeProj[colProj]));
-            string emsg = IDBErrorInfo::instance()->errorMsg(ERR_AGGREGATE_TYPE_NOT_SUPPORT, args);
-            cerr << "prep2PhasesAggregate: " << emsg << endl;
-            throw IDBExcept(emsg, ERR_AGGREGATE_TYPE_NOT_SUPPORT);
-          }
-
           wideDecimalOrLongDouble(colProj, typeProj[colProj], precisionProj, scaleProj, width, typeAggPm,
                                   scaleAggPm, precisionAggPm, widthAggPm);
 
@@ -3877,6 +3859,7 @@ void TupleAggregateStep::prep2PhasesDistinctAggregate(JobInfo& jobInfo, vector<R
     // project only unique oids, but they may be repeated in aggregation
     // collect the projected column info, prepare for aggregation
     vector<uint32_t> width;
+    width.reserve(keysProj.size());
     map<uint32_t, int> projColPosMap;
 
     for (uint64_t i = 0; i < keysProj.size(); i++)
@@ -4094,23 +4077,6 @@ void TupleAggregateStep::prep2PhasesDistinctAggregate(JobInfo& jobInfo, vector<R
         case ROWAGG_SUM:
         case ROWAGG_AVG:
         {
-          if (typeProj[colProj] == CalpontSystemCatalog::CHAR ||
-              typeProj[colProj] == CalpontSystemCatalog::VARCHAR ||
-              typeProj[colProj] == CalpontSystemCatalog::BLOB ||
-              typeProj[colProj] == CalpontSystemCatalog::TEXT ||
-              typeProj[colProj] == CalpontSystemCatalog::DATE ||
-              typeProj[colProj] == CalpontSystemCatalog::DATETIME ||
-              typeProj[colProj] == CalpontSystemCatalog::TIMESTAMP ||
-              typeProj[colProj] == CalpontSystemCatalog::TIME)
-          {
-            Message::Args args;
-            args.add("sum/average");
-            args.add(colTypeIdString(typeProj[colProj]));
-            string emsg = IDBErrorInfo::instance()->errorMsg(ERR_AGGREGATE_TYPE_NOT_SUPPORT, args);
-            cerr << "prep2PhasesDistinctAggregate: " << emsg << endl;
-            throw IDBExcept(emsg, ERR_AGGREGATE_TYPE_NOT_SUPPORT);
-          }
-
           oidsAggPm.push_back(oidsProj[colProj]);
           keysAggPm.push_back(aggKey);
           csNumAggPm.push_back(8);
@@ -4483,23 +4449,6 @@ void TupleAggregateStep::prep2PhasesDistinctAggregate(JobInfo& jobInfo, vector<R
           // avgFuncMap.insert(make_pair(key, funct));
           case ROWAGG_DISTINCT_SUM:
           {
-            if (typeAggUm[colUm] == CalpontSystemCatalog::CHAR ||
-                typeAggUm[colUm] == CalpontSystemCatalog::VARCHAR ||
-                typeAggUm[colUm] == CalpontSystemCatalog::BLOB ||
-                typeAggUm[colUm] == CalpontSystemCatalog::TEXT ||
-                typeAggUm[colUm] == CalpontSystemCatalog::DATE ||
-                typeAggUm[colUm] == CalpontSystemCatalog::DATETIME ||
-                typeAggUm[colUm] == CalpontSystemCatalog::TIMESTAMP ||
-                typeAggUm[colUm] == CalpontSystemCatalog::TIME)
-            {
-              Message::Args args;
-              args.add("sum/average");
-              args.add(colTypeIdString(typeAggUm[colUm]));
-              string emsg = IDBErrorInfo::instance()->errorMsg(ERR_AGGREGATE_TYPE_NOT_SUPPORT, args);
-              cerr << "prep2PhasesDistinctAggregate: " << emsg << endl;
-              throw IDBExcept(emsg, ERR_AGGREGATE_TYPE_NOT_SUPPORT);
-            }
-
             oidsAggDist.push_back(oidsAggUm[colUm]);
             keysAggDist.push_back(retKey);
             csNumAggDist.push_back(8);
@@ -5332,7 +5281,7 @@ void TupleAggregateStep::aggregateRowGroups()
 
   fDoneAggregate = true;
 
-  while (more)
+  while (more && dlIn)
     more = dlIn->next(fInputIter, &rgData);
 
   if (traceOn())
@@ -5555,18 +5504,18 @@ void TupleAggregateStep::threadedAggregateRowGroups(uint32_t threadID)
               // The key is the groupby columns, which are the leading columns.
               // TBD This approach could potential
               // put all values in on bucket.
-	      // The fAggregator->hasRollup() is true when we perform one-phase
-	      // aggregation and also are doing subtotals' computations.
-	      // Subtotals produce new keys whose hash values may not be in
-	      // the processing bucket. Consider case for key tuples (1,2) and (1,3).
-	      // Their subtotals's keys will be (1, NULL) and (1, NULL)
-	      // but they will be left in their processing buckets and never
-	      // gets aggregated properly.
-	      // Due to this, we put all rows into the same bucket 0 when perfoming
-	      // single-phase aggregation with subtotals.
-	      // For all other cases (single-phase without subtotals and two-phase
-	      // aggregation with and without subtotals) fAggregator->hasRollup() is false.
-	      // In these cases we have full parallel processing as expected.
+              // The fAggregator->hasRollup() is true when we perform one-phase
+              // aggregation and also are doing subtotals' computations.
+              // Subtotals produce new keys whose hash values may not be in
+              // the processing bucket. Consider case for key tuples (1,2) and (1,3).
+              // Their subtotals's keys will be (1, NULL) and (1, NULL)
+              // but they will be left in their processing buckets and never
+              // gets aggregated properly.
+              // Due to this, we put all rows into the same bucket 0 when perfoming
+              // single-phase aggregation with subtotals.
+              // For all other cases (single-phase without subtotals and two-phase
+              // aggregation with and without subtotals) fAggregator->hasRollup() is false.
+              // In these cases we have full parallel processing as expected.
               uint64_t hash = fAggregator->hasRollup() ? 0 : rowgroup::hashRow(rowIn, hashLens[0] - 1);
               int bucketID = hash % fNumOfBuckets;
               rowBucketVecs[bucketID][0].emplace_back(rowIn.getPointer(), hash);
@@ -5591,6 +5540,16 @@ void TupleAggregateStep::threadedAggregateRowGroups(uint32_t threadID)
             uint32_t c = (ci + shift) % fNumOfBuckets;
             if (!fEndOfResult && !bucketDone[c] && fAgg_mutex[c]->try_lock())
             {
+              if (fEndOfResult)
+              {
+                // This means that an exception was thrown while processing a bucket
+                // in another thread, which may leave the RowAggStorage state inconsistent.
+                // In this case, execution should be terminated immediately, as the result
+                // (an aggregation error) is already known
+                didWork = true;
+                fAgg_mutex[c]->unlock();
+                break;
+              }
               try
               {
                 didWork = true;
@@ -5605,6 +5564,7 @@ void TupleAggregateStep::threadedAggregateRowGroups(uint32_t threadID)
               }
               catch (...)
               {
+                fEndOfResult = true;
                 fAgg_mutex[c]->unlock();
                 throw;
               }
@@ -5651,7 +5611,7 @@ void TupleAggregateStep::threadedAggregateRowGroups(uint32_t threadID)
   if (!locked)
     fMutex.lock();
 
-  while (more)
+  while (more && dlIn)
     more = dlIn->next(fInputIter, &rgData);
 
   fMutex.unlock();

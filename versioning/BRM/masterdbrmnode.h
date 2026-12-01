@@ -26,6 +26,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <boost/thread.hpp>
 #include <boost/scoped_ptr.hpp>
 
@@ -87,6 +90,9 @@ class MasterDBRMNode
   MasterDBRMNode();
   ~MasterDBRMNode();
 
+  MasterDBRMNode(const MasterDBRMNode& m) = delete;
+  MasterDBRMNode& operator=(const MasterDBRMNode& m) = delete;
+
   /** @brief The primary function of the class.
    *
    * The main loop of the master node.  It accepts connections from the DBRM
@@ -141,7 +147,7 @@ class MasterDBRMNode
     return readOnly;
   }
   /** @brief Connects to the all workers */
-  void connectToWorkers(const size_t connectTimeoutSecs);
+  void connectToWorkers(size_t connectTimeoutSecs);
 
   /** @brief Extracts number of workers and connection timeout from the config */
   void getNumWorkersAndTimeout(size_t& connectTimeoutSecs, const std::string& methodName,
@@ -165,17 +171,26 @@ class MasterDBRMNode
     boost::thread* t;
   };
 
-  MasterDBRMNode(const MasterDBRMNode& m) = delete;
-  MasterDBRMNode& operator=(const MasterDBRMNode& m) = delete;
-
   void initMsgQueues(config::Config* config);
   void msgProcessor();
   void distribute(messageqcpp::ByteStream* msg);
-  void undo() throw();
+  void undo() noexcept;
+
+  /* Drops and remakes the connection to every worker. The caller holds slaveLock. Returns true when all
+     are connected. */
+  bool resetWorkerConnections();
+
+  /* After a read error from a worker, reconnects every worker and ends the halt. Returns true when it
+     did. */
+  bool reconnectWorkersAfterNetError();
+
+  // Sends OWNER_CHECK to every worker; fails without asking any while halted
+  int askWorkersOwnerCheck(messageqcpp::ByteStream& cmd, std::vector<messageqcpp::ByteStream*>* responses,
+                           bool& readErrFlag);
   void confirm();
-  void sendError(messageqcpp::IOSocket* dest, uint8_t err) const throw();
+  void sendError(messageqcpp::IOSocket* dest, uint8_t err) const noexcept;
   int gatherResponses(uint8_t cmd, uint32_t msgCmdLength, std::vector<messageqcpp::ByteStream*>* responses,
-                      bool& readErrFlag) throw();
+                      bool& readErrFlag) noexcept;
   int compareResponses(uint8_t cmd, uint32_t msgCmdLength,
                        const std::vector<messageqcpp::ByteStream*>& responses) const;
   void finalCleanup();
@@ -251,11 +266,18 @@ class MasterDBRMNode
   boost::mutex mutex2;      // protects params and the hand-off  TODO: simplify
   boost::mutex slaveLock;   // syncs communication with the slaves
   boost::mutex serverLock;  // kludge to synchronize reloading
-  std::mutex cpimportMutex;
-  std::condition_variable cpimportJobsCond;
+  std::mutex jobsMutex;
+  std::condition_variable jobsCond;
   int runners, NumWorkers;
   ThreadParams* params;
-  volatile bool die, halting;
+  std::atomic<bool> die;
+  std::atomic<bool> halting;
+  // halting was set by a read error from a worker, not by a HALT command
+  std::atomic<bool> haltedOnNetError{false};
+  // a read error left replies unread on some connection; reset them all before the next command
+  std::atomic<bool> workerSocketsDirty{false};
+  // doHalt() took slaveLock, so doResume() has it to release
+  std::atomic<bool> haltHoldsSlaveLock{false};
   bool reloadCmd;
   mutable bool readOnly;
   // Maximum time to wait for worker responses/reconfigure before forcing read-only

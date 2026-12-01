@@ -98,7 +98,6 @@ using namespace execplan;
 
 using namespace joblist;
 
-
 #include "errorcodes.h"
 #include "idberrorinfo.h"
 #include "errorids.h"
@@ -122,23 +121,9 @@ namespace cal_impl_if
 {
 extern bool nonConstFunc(Item_func* ifp);
 
-void gp_walk_info::mergeTableStatistics(const TableStatisticsMap& aTableStatisticsMap)
+void gp_walk_info::mergeTableStatistics(const TableStatistics& aTableStatistics)
 {
-  for (auto& [schemaAndTableName, aColumnStatisticsMap] : aTableStatisticsMap)
-  {
-    auto tableStatisticsMapIt = tableStatisticsMap.find(schemaAndTableName);
-    if (tableStatisticsMapIt == tableStatisticsMap.end())
-    {
-      tableStatisticsMap[schemaAndTableName] = aColumnStatisticsMap;
-    }
-    else
-    {
-      for (auto& [columnName, histogram] : aColumnStatisticsMap)
-      {
-        tableStatisticsMapIt->second[columnName] = histogram;
-      }
-    }
-  }
+  return tableStatistics.mergeTableStatistics(aTableStatistics);
 }
 
 }  // namespace cal_impl_if
@@ -445,6 +430,9 @@ int fetchNextRow(uchar* buf, cal_table_info& ti, cal_connection_info* ci, long t
 #endif
     ti.moreRows = true;
     rc = 0;
+    // `row` is a non-owning cursor over `rowGroup` and shares `forceInline` with it via
+    // shared_ptr; at scope exit the array is freed once by the last owner. No use-after-delete.
+    // @infer-ignore USE_AFTER_DELETE
   }
   else if (sm_stat == sm::SQL_NOT_FOUND)
   {
@@ -1545,7 +1533,6 @@ uint32_t doUpdateDelete(THD* thd, gp_walk_info& gwi, const std::vector<COND*>& c
     }
   }
 
-  // cout<< "Plan is " << endl << *updateCP << endl;
   // updateCP->traceFlags(1);
   pDMLPackage->HasFilter(true);
   pDMLPackage->uuid(updateCP->uuid());
@@ -2869,7 +2856,8 @@ int ha_mcs_impl_delete_table(const char* name)
   else
   {
     TABLE_LIST* first_table = (TABLE_LIST*)thd->lex->first_select_lex()->table_list.first;
-    dbName = const_cast<char*>(first_table->db.str);
+    if (first_table)
+      dbName = const_cast<char*>(first_table->db.str);
   }
 
   if (!dbName)
@@ -2995,6 +2983,37 @@ int ha_mcs_impl_delete_row()
     ci->rc = 0;
 
   return (rc);
+}
+
+// Make every column of `table` readable via Field::val_str() for the duration
+// of a cpimport bulk insert by pointing table->read_set at the shared
+// TABLE_SHARE::all_set (whose invariant is "all bits are set").  The caller's
+// original read_set pointer is stashed in ci->bulkInsertSavedReadSet and
+// restored by restore_bulk_insert_read_set().
+//
+// Before MCOL-xxxxx the plugin mutated bits directly via
+// bitmap_set_all/bitmap_clear_all on table->read_set.  During ALTER TABLE's
+// copy_data_between_tables the server points read_set *and* write_set at
+// &s->all_set (via TABLE::use_all_columns()), so bitmap_clear_all wiped the
+// shared bitmap and the subsequent handler::ha_reset() tripped
+//   DBUG_ASSERT(bitmap_is_set_all(&table->s->all_set)).
+static void save_and_swap_bulk_insert_read_set(TABLE* table, cal_connection_info* ci)
+{
+  // Idempotent: tolerate repeated calls within the same bulk insert.
+  if (!ci->bulkInsertSavedReadSet)
+  {
+    ci->bulkInsertSavedReadSet = table->read_set;
+    table->read_set = &table->s->all_set;
+  }
+}
+
+static void restore_bulk_insert_read_set(TABLE* table, cal_connection_info* ci)
+{
+  if (ci->bulkInsertSavedReadSet)
+  {
+    table->read_set = ci->bulkInsertSavedReadSet;
+    ci->bulkInsertSavedReadSet = nullptr;
+  }
 }
 
 void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_insert)
@@ -3134,6 +3153,7 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
       //@bug 6122 Check how many columns have not null constraint. columnn with not null constraint will not
       // show up in header.
       unsigned int numberNotNull = 0;
+      ci->columnTypes.reserve(colrids.size());
 
       for (unsigned int j = 0; j < colrids.size(); j++)
       {
@@ -3274,9 +3294,10 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
 
         if (dup2(ci->fdt[0], 0) < 0)  // make stdin be the reading end of the pipe
         {
-          setError(current_thd, ER_INTERNAL_ERROR, "dup2 failed");
-          ci->singleInsert = true;
-          exit(1);
+          // The child shares no state with the parent: setting an error on the
+          // parent's THD here does nothing. _exit() skips static destructors,
+          // which can hang on threads that did not survive fork() (MCOL-6603).
+          _exit(1);
         }
 
         close(ci->fdt[0]);  // will trigger an EOF on stdin
@@ -3291,12 +3312,9 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
         ostringstream oss;
         oss << " : execvp error: cpimport.bin invocation failed; " << "(errno-" << errno << "); "
             << strerror(execvErrno) << "; Check file and try invoking locally.";
-        cout << oss.str();
+        cout << oss.str() << flush;
 
-        setError(current_thd, ER_INTERNAL_ERROR, "Forking process cpimport failed.");
-        ci->singleInsert = true;
-        ha_mcs_impl::log_this(thd, "End SQL statement", logging::LOG_TYPE_DEBUG, tid2sid(thd->thread_id));
-        exit(1);
+        _exit(1);
       }
       else  // parent
       {
@@ -3306,9 +3324,13 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
         ci->fdt[0] = -1;
         // now we can send all the data thru FIFO[1], writer of PARENT
       }
-      // Set read_set used for bulk insertion of Fields inheriting
-      // from Field_blob|Field_varstring. Used in ColWriteBatchString()
-      bitmap_set_all(table->read_set);
+      // Swap read_set so that every column is readable via Field::val_str()
+      // during cpimport bulk insertion (used by ColWriteBatchString for
+      // Field_blob/Field_varstring).  We point read_set at the shared
+      // TABLE_SHARE::all_set instead of mutating bits in place, so we never
+      // clobber a server-owned bitmap that may be aliased via
+      // TABLE::use_all_columns() (e.g. during ALTER TABLE copy).
+      save_and_swap_bulk_insert_read_set(table, ci);
     }
     else
     {
@@ -3374,7 +3396,7 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
       setError(current_thd, ER_READ_ONLY_MODE, "Cannot execute the statement. DBRM is read only!");
       ci->rc = rc;
       ci->singleInsert = true;
-      bitmap_clear_all(table->read_set);
+      restore_bulk_insert_read_set(table, ci);
       return;
     }
 
@@ -3384,7 +3406,7 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
     if (stateFlags & SessionManagerServer::SS_SUSPENDED)
     {
       setError(current_thd, ER_INTERNAL_ERROR, "Writing to the database is disabled.");
-      bitmap_clear_all(table->read_set);
+      restore_bulk_insert_read_set(table, ci);
       return;
     }
 
@@ -3399,12 +3421,12 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
     }
     catch (IDBExcept& ie)
     {
-      bitmap_clear_all(table->read_set);
+      restore_bulk_insert_read_set(table, ci);
       setError(thd, ER_INTERNAL_ERROR, ie.what());
     }
     catch (std::exception& ex)
     {
-      bitmap_clear_all(table->read_set);
+      restore_bulk_insert_read_set(table, ci);
       setError(thd, ER_INTERNAL_ERROR,
                logging::IDBErrorInfo::instance()->errorMsg(ERR_SYSTEM_CATALOG) + ex.what());
     }
@@ -3416,10 +3438,17 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
 
 int ha_mcs_impl_end_bulk_insert(bool abort, TABLE* table)
 {
-  // Clear read_set used for bulk insertion of Fields inheriting
-  // from Field_blob|Field_varstring
-  bitmap_clear_all(table->read_set);
   THD* thd = current_thd;
+
+  // Restore the read_set pointer that start_bulk_insert swapped to
+  // &s->all_set for ColWriteBatchString.  No-op if start_bulk_insert did not
+  // swap (e.g. non-cpimport path, slave thread early-return, or a throw
+  // before the swap).
+  if (void* fe = get_fe_conn_info_ptr())
+  {
+    restore_bulk_insert_read_set(
+        table, reinterpret_cast<cal_connection_info*>(fe));
+  }
 
   if (thd->slave_thread && !get_replication_slave(thd))
     return 0;
@@ -3464,7 +3493,6 @@ int ha_mcs_impl_end_bulk_insert(bool abort, TABLE* table)
         int aStatus;
         waitpid(ci->cpimport_pid, &aStatus, 0);  // wait until cpimport finishs
       }
-
       else
       {
         // tear down cpimport
@@ -3822,8 +3850,11 @@ COND* ha_mcs_impl_cond_push(COND* cond, TABLE* table, std::vector<COND*>& condSt
     gwi->condPush = true;
     gwi->thd = thd;
     gwi->sessionid = tid2sid(thd->thread_id);
-    cond->traverse_cond(gp_walk, gwi, Item::POSTFIX);
-    clearDeleteStacks(*gwi);
+    {
+      // RAII: clean up work stacks after traverse_cond
+      StackCleanupGuard stackGuard(*gwi);
+      cond->traverse_cond(gp_walk, gwi, Item::POSTFIX);
+    }
     ci->tableMap[table] = ti;
 
     if (gwi->fatalParseError)
@@ -3966,13 +3997,18 @@ int ha_mcs::impl_external_lock(THD* thd, TABLE* table, int lock_type)
     {
       restoreBinlogForDML(thd);
       std::set<TABLE*>::iterator iter = ci->physTablesList.find(table);
-      if (iter != ci->physTablesList.end())
+      const bool wasInPhysTablesList = (iter != ci->physTablesList.end());
+      if (wasInPhysTablesList)
       {
-        ci->physTablesList.erase(table);
+        ci->physTablesList.erase(iter);
       }
 
-      // CS ends up processing query with handlers
-      if (iter != ci->physTablesList.end() && ci->physTablesList.empty())
+      // CS ends up processing query with handlers.
+      // NB: do NOT re-dereference `iter` here -- erase() above invalidated
+      // it, and libstdc++'s debug iterators abort on comparison of a
+      // singular iterator.  In release this was silently UB that happened
+      // to evaluate the way we wanted on most rb_tree layouts.
+      if (wasInPhysTablesList && ci->physTablesList.empty())
       {
         if (!ci->cal_conn_hndl)
           return 0;

@@ -119,11 +119,245 @@ typedef dmlpackage::TableValuesMap TableValuesMap;
 typedef std::map<execplan::CalpontSystemCatalog::TableAliasName, std::pair<int, TABLE_LIST*>> TableMap;
 typedef std::tr1::unordered_map<TABLE_LIST*, std::vector<COND*>> TableOnExprList;
 typedef std::tr1::unordered_map<TABLE_LIST*, uint> TableOuterJoinMap;
+
+class ColumnStatistics;
+using MDBColumnStatistics = Column_statistics;
 using ColumnName = std::string;
-using ColumnStatisticsMap =
-    std::unordered_map<ColumnName, std::pair<execplan::SimpleColumn, std::vector<Histogram_json_hb*>>>;
+using ColumnStatisticsMap = std::unordered_map<ColumnName, ColumnStatistics>;
 using TableStatisticsMap =
     std::unordered_map<SchemaAndTableName, ColumnStatisticsMap, SchemaAndTableNameHash>;
+
+#if MYSQL_VERSION_ID >= 110406
+class ColumnStatistics
+{
+ public:
+  ColumnStatistics(execplan::SimpleColumn& column, MDBColumnStatistics* mdbStatisticsWithHistogram)
+   : column(column)
+  {
+    Histogram_json_hb* histogram = dynamic_cast<Histogram_json_hb*>(mdbStatisticsWithHistogram->histogram);
+    if (histogram)
+    {
+      histograms.push_back(histogram);
+    }
+    if (mdbStatisticsWithHistogram->min_max_values_are_provided())
+    {
+      minValue = mdbStatisticsWithHistogram->min_value;
+      maxValue = mdbStatisticsWithHistogram->max_value;
+    }
+  }
+  ColumnStatistics() = default;
+
+  static bool hasHistogramOrMinAndMaxRangeValues(MDBColumnStatistics* mdbStatisticsWithHistogram)
+  {
+    return dynamic_cast<Histogram_json_hb*>(mdbStatisticsWithHistogram->histogram) != nullptr ||
+           mdbStatisticsWithHistogram->min_max_values_are_provided();
+  }
+
+  void addHistogram(MDBColumnStatistics* mdbStatisticsWithHistogram)
+  {
+    Histogram_json_hb* histogram = dynamic_cast<Histogram_json_hb*>(mdbStatisticsWithHistogram->histogram);
+    if (histogram)
+    {
+      histograms.push_back(histogram);
+    }
+    if (mdbStatisticsWithHistogram->min_max_values_are_provided())
+    {
+      minValue = mdbStatisticsWithHistogram->min_value;
+      maxValue = mdbStatisticsWithHistogram->max_value;
+    }
+  }
+
+  const Histogram_json_hb* getHistogram() const
+  {
+    if (histograms.empty())
+      return nullptr;
+    return histograms.front();
+  }
+
+  bool hasNonEmptyHistogram() const
+  {
+    auto histogram = getHistogram();
+    return histogram && !histogram->get_json_histogram().empty();
+  }
+
+  bool hasMinAndMaxRangeValues() const
+  {
+    return hasMinValue() && hasMaxValue();
+  }
+
+  execplan::SimpleColumn& getColumn()
+  {
+    return column;
+  }
+
+  bool hasMinValue() const
+  {
+    return minValue != nullptr;
+  }
+
+  bool hasMaxValue() const
+  {
+    return maxValue != nullptr;
+  }
+
+  std::optional<int64_t> getIntMinValue() const
+  {
+    return (minValue) ? std::optional<int64_t>(minValue->val_int()) : std::nullopt;
+  }
+
+  std::optional<uint64_t> getUIntMinValue() const
+  {
+    return (minValue) ? std::optional<uint64_t>(minValue->val_uint()) : std::nullopt;
+  }
+
+  std::optional<int64_t> getIntMaxValue() const
+  {
+    return (maxValue) ? std::optional<int64_t>(maxValue->val_int()) : std::nullopt;
+  }
+
+  std::optional<uint64_t> getUIntMaxValue() const
+  {
+    return (maxValue) ? std::optional<uint64_t>(maxValue->val_uint()) : std::nullopt;
+  }
+
+ private:
+  execplan::SimpleColumn column;
+  std::vector<Histogram_json_hb*> histograms;
+  Field* minValue{nullptr};
+  Field* maxValue{nullptr};
+};
+#else
+class ColumnStatistics
+{
+ public:
+  ColumnStatistics(execplan::SimpleColumn& /*column*/, MDBColumnStatistics* /*mdbStatisticsWithHistogram*/)
+  {
+  }
+  ColumnStatistics() = default;
+
+  static bool hasHistogramOrMinAndMaxRangeValues(MDBColumnStatistics* /*mdbStatisticsWithHistogram*/)
+  {
+    return false;
+  }
+
+  execplan::SimpleColumn& getColumn()
+  {
+    return column;
+  }
+
+  const Histogram_json_hb* getHistogram() const
+  {
+    return nullptr;
+  }
+
+  void addHistogram(MDBColumnStatistics* /*mdbStatisticsWithHistogram*/)
+  {
+  }
+
+  bool hasMinAndMaxRangeValues() const
+  {
+    return false;
+  }
+
+  bool hasNonEmptyHistogram() const
+  {
+    return false;
+  }
+
+  std::optional<int64_t> getIntMinValue() const
+  {
+    return std::nullopt;
+  }
+
+  std::optional<uint64_t> getUIntMinValue() const
+  {
+    return std::nullopt;
+  }
+
+  std::optional<int64_t> getIntMaxValue() const
+  {
+    return std::nullopt;
+  }
+
+  std::optional<uint64_t> getUIntMaxValue() const
+  {
+    return std::nullopt;
+  }
+
+ private:
+  execplan::SimpleColumn column;
+};
+#endif
+
+struct TableStatistics
+{
+  TableStatistics() = default;
+
+  void createOrUpdate(SchemaAndTableName tableName, const char* fieldName, execplan::SimpleColumn& sc,
+                      MDBColumnStatistics* statistics)
+  {
+    if (!ColumnStatistics::hasHistogramOrMinAndMaxRangeValues(statistics))
+    {
+      return;
+    }
+
+    auto tableStatisticsIt = tableStatistics_.find(tableName);
+    {
+      if (tableStatisticsIt == tableStatistics_.end())
+      {
+        tableStatistics_[tableName][fieldName] = {sc, statistics};
+      }
+      else
+      {
+        auto columnStatisticsMapIt = tableStatisticsIt->second.find(fieldName);
+        if (columnStatisticsMapIt == tableStatisticsIt->second.end())
+        {
+          tableStatisticsIt->second[fieldName] = {sc, statistics};
+        }
+        else
+        {
+          columnStatisticsMapIt->second.addHistogram(statistics);
+        }
+      }
+    }
+  }
+
+  std::optional<ColumnStatisticsMap*> findStatisticsForATable(SchemaAndTableName& schemaAndTableName)
+  {
+    auto tableStatisticsIt = tableStatistics_.find(schemaAndTableName);
+
+    if (tableStatisticsIt == tableStatistics_.end())
+    {
+      return std::nullopt;
+    }
+
+    return {&tableStatisticsIt->second};
+  }
+
+  void mergeTableStatistics(const TableStatistics& aTableStatistics)
+  {
+    for (auto& [schemaAndTableName, aColumnStatisticsMap] : aTableStatistics.tableStatistics_)
+    {
+      auto tableStatisticsIt = tableStatistics_.find(schemaAndTableName);
+      if (tableStatisticsIt == tableStatistics_.end())
+      {
+        tableStatistics_[schemaAndTableName] = aColumnStatisticsMap;
+      }
+      else
+      {
+        // Note: This algo overwrites histograms but shouldn't be a problem b/c
+        // statistics can't change.
+        for (auto& [columnName, histogram] : aColumnStatisticsMap)
+        {
+          tableStatisticsIt->second[columnName] = histogram;
+        }
+      }
+    }
+  }
+
+ private:
+  TableStatisticsMap tableStatistics_;
+};
 
 // This structure is used to store MDB AST -> CSEP translation context.
 // There is a column statistics for some columns in a query.
@@ -139,7 +373,7 @@ struct gp_walk_info
   execplan::CalpontSelectExecutionPlan::ReturnedColumnList orderByCols;
   std::vector<Item*> extSelAggColsItems;
   execplan::CalpontSelectExecutionPlan::ColumnMap columnMap;
-  TableStatisticsMap tableStatisticsMap;
+  TableStatistics tableStatistics;
   // This vector temporarily hold the projection columns to be added
   // to the returnedCols vector for subquery processing. It will be appended
   // to the end of returnedCols when the processing is finished.
@@ -181,6 +415,7 @@ struct gp_walk_info
   bool aggOnSelect;
   bool hasWindowFunc;
   bool hasSubSelect;
+  bool isRecursiveWithTable = false;
   SubQuery* lastSub;
   std::vector<View*> viewList;
   std::map<std::string, execplan::ParseTree*> derivedTbFilterMap;
@@ -230,7 +465,7 @@ struct gp_walk_info
   SubQuery** subQueriesChain;
 
   gp_walk_info(long timeZone_, SubQuery** subQueriesChain_)
-   : tableStatisticsMap({})
+   : tableStatistics({})
    , sessionid(0)
    , fatalParseError(false)
    , condPush(false)
@@ -262,17 +497,10 @@ struct gp_walk_info
   }
   ~gp_walk_info();
 
-  void mergeTableStatistics(const TableStatisticsMap& tableStatisticsMap);
-  std::optional<ColumnStatisticsMap> findStatisticsForATable(SchemaAndTableName& schemaAndTableName)
+  void mergeTableStatistics(const TableStatistics& tableStatistics);
+  std::optional<ColumnStatisticsMap*> findStatisticsForATable(SchemaAndTableName& schemaAndTableName)
   {
-    auto tableStatisticsMapIt = tableStatisticsMap.find(schemaAndTableName);
-
-    if (tableStatisticsMapIt == tableStatisticsMap.end())
-    {
-      return std::nullopt;
-    }
-
-    return {tableStatisticsMapIt->second};
+    return tableStatistics.findStatisticsForATable(schemaAndTableName);
   }
 };
 
@@ -347,6 +575,7 @@ struct cal_connection_info
    , useCpimport(mcs_use_import_for_batchinsert_mode_t::ON)
    , delimiter('\7')
    , affectedRows(0)
+   , bulkInsertSavedReadSet(nullptr)
   {
     auto* cf = config::Config::makeConfig();
     if (checkQueryStats(cf))
@@ -427,6 +656,19 @@ struct cal_connection_info
   // MCOL-1101 remove compilation unit variable rmParms
   std::vector<execplan::RMParam> rmParms;
   long long affectedRows;
+  // Saved table->read_set pointer for the duration of a cpimport bulk insert.
+  // The bulk-insert path needs every column readable via Field::val_str()
+  // (from ColWriteBatchString), which requires the read_set to have all bits
+  // set.  Previously the plugin mutated the bits directly via
+  // bitmap_set_all/bitmap_clear_all on table->read_set.  That breaks when the
+  // server pointed read_set at the shared TABLE_SHARE::all_set (e.g. during
+  // ALTER TABLE's copy_data_between_tables via TABLE::use_all_columns()),
+  // because bitmap_clear_all then wipes s->all_set and the next
+  // handler::ha_reset() fires bitmap_is_set_all(&table->s->all_set).
+  // We now save the original pointer and swap read_set to &s->all_set for the
+  // duration of the bulk insert, restoring it in ha_mcs_impl_end_bulk_insert
+  // (or on an early-error return from start_bulk_insert).
+  MY_BITMAP* bulkInsertSavedReadSet;
 };
 
 const std::string infinidb_err_msg =
@@ -447,6 +689,24 @@ void setError(THD* thd, uint32_t errcode, const std::string errmsg, gp_walk_info
 void setError(THD* thd, uint32_t errcode, const std::string errmsg);
 void gp_walk(const Item* item, void* arg);
 void clearDeleteStacks(gp_walk_info& gwi);
+
+// RAII guard to unconditionally clean up work stacks when going out of scope.
+class StackCleanupGuard
+{
+ public:
+  explicit StackCleanupGuard(gp_walk_info& gwi) : fgwi(gwi)
+  {
+  }
+  ~StackCleanupGuard()
+  {
+    clearDeleteStacks(fgwi);
+  }
+  StackCleanupGuard(const StackCleanupGuard&) = delete;
+  StackCleanupGuard& operator=(const StackCleanupGuard&) = delete;
+
+ private:
+  gp_walk_info& fgwi;
+};
 void parse_item(Item* item, std::vector<Item_field*>& field_vec, bool& hasNonSupportItem, uint16& parseInfo,
                 gp_walk_info* gwip = nullptr);
 const std::string bestTableName(const Item_field* ifp);
@@ -476,8 +736,6 @@ void addIntervalArgs(gp_walk_info* gwip, Item_func* ifp, funcexp::FunctionParm& 
 void castCharArgs(gp_walk_info* gwip, Item_func* ifp, funcexp::FunctionParm& functionParms);
 void castDecimalArgs(gp_walk_info* gwip, Item_func* ifp, funcexp::FunctionParm& functionParms);
 void castTypeArgs(gp_walk_info* gwip, Item_func* ifp, funcexp::FunctionParm& functionParms);
-// void parse_item (Item* item, std::vector<Item_field*>& field_vec, bool& hasNonSupportItem, uint16&
-// parseInfo);
 bool isPredicateFunction(Item* item, gp_walk_info* gwip);
 execplan::ParseTree* buildRowPredicate(gp_walk_info* gwip, execplan::RowColumn* lhs, execplan::RowColumn* rhs,
                                        std::string predicateOp);
@@ -495,9 +753,6 @@ execplan::CalpontSystemCatalog::ColType colType_MysqlToIDB(const Item* item);
 execplan::SPTP getIntervalType(gp_walk_info* gwip, int interval_type);
 uint32_t isPseudoColumn(std::string funcName);
 void setDerivedTable(execplan::ParseTree* n);
-execplan::ParseTree* setDerivedFilter(gp_walk_info* gwip, execplan::ParseTree*& n,
-                                      std::map<std::string, execplan::ParseTree*>& obj,
-                                      execplan::CalpontSelectExecutionPlan::SelectList& derivedTbList);
 void derivedTableOptimization(gp_walk_info* gwip, execplan::SCSEP& csep);
 bool buildEqualityPredicate(execplan::ReturnedColumn* lhs, execplan::ReturnedColumn* rhs, gp_walk_info* gwip,
                             boost::shared_ptr<execplan::Operator>& sop, const Item_func::Functype& funcType,

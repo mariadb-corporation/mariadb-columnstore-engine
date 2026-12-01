@@ -90,9 +90,10 @@ DiskJoinStep::DiskJoinStep(TupleHashJoinStep* t, int djsIndex, int joinIndex, bo
     largeLimit = numeric_limits<int64_t>::max();
 
   uint64_t totalUMMemory = thjs->resourceManager->getConfiguredUMMemLimit();
+  auto allocator = thjs->resourceManager->getAllocator<rowgroup::RGDataBufType>();
   jp.reset(new JoinPartition(largeRG, smallRG, smallKeyCols, largeKeyCols, typeless,
                              (joinType & ANTI) && (joinType & MATCHNULLS), (bool)fe, totalUMMemory,
-                             partitionSize, maxPartitionTreeDepth));
+                             partitionSize, maxPartitionTreeDepth, allocator));
 
   if (cancelled())
   {
@@ -525,11 +526,11 @@ void DiskJoinStep::joinFcn(const uint32_t threadID)
               // cout << "inserting a full RG" << endl;
               if (thjs)
               {
-                if (!thjs->getMemory(l_outputRG.getMaxDataSizeWithStrings()))
+                if (!thjs->getMemory(l_outputRG.getSizeWithStrings()))
                 {
                   // FIXME: This is also looks wrong.
                   // calculate guess of size required for error message
-                  uint64_t memReqd = (l_outputRG.getMaxDataSizeWithStrings()) / 1048576;
+                  uint64_t memReqd = (l_outputRG.getSizeWithStrings()) / 1048576;
                   Message::Args args;
                   args.add(memReqd);
                   args.add(thjs->resourceManager->getConfiguredUMMemLimit() / 1048576);

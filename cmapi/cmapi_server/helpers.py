@@ -9,6 +9,7 @@ import datetime
 import logging
 import os
 import socket
+import subprocess
 import time
 from collections import namedtuple
 from random import random
@@ -18,17 +19,25 @@ from urllib.parse import urlencode, urlunparse
 
 import aiohttp
 import lxml.objectify
+from lxml import etree
 import requests
 from tracing.traced_session import get_traced_session
 from tracing.traced_aiohttp import create_traced_async_session
 
-from cmapi_server.exceptions import CMAPIBasicError
+from cmapi_server.exceptions import CEJError, CMAPIBasicError
 # Bug in pylint https://github.com/PyCQA/pylint/issues/4584
 requests.packages.urllib3.disable_warnings()  # pylint: disable=no-member
 
 from cmapi_server.constants import (
-    CMAPI_CONF_PATH, CMAPI_DEFAULT_CONF_PATH, DEFAULT_MCS_CONF_PATH,
-    DEFAULT_SM_CONF_PATH, LOCALHOSTS, _version
+    CMAPI_CONF_PATH,
+    CMAPI_DEFAULT_CONF_PATH,
+    DEFAULT_MCS_CONF_PATH,
+    DEFAULT_SM_CONF_PATH,
+    DMLPROC_SHUTDOWN_TIMEOUT,
+    LOCALHOSTS,
+    LONG_REQUEST_TIMEOUT,
+    TRANSACTION_TIMEOUT,
+    _version
 )
 from cmapi_server.handlers.cej import CEJPasswordHandler
 from cmapi_server.managers.process import MCSProcessManager
@@ -47,6 +56,14 @@ def get_id() -> int:
     return int(random() * 1000000)
 
 
+def get_or_create_child_xml_node(parent, name: str):
+    """Get a direct child by tag name or create it if missing."""
+    node = parent.find(f'./{name}')
+    if node is None:
+        node = etree.SubElement(parent, name)
+    return node
+
+
 def start_transaction(
     config_filename: str = CMAPI_CONF_PATH,
     cs_config_filename: str = DEFAULT_MCS_CONF_PATH,
@@ -54,7 +71,7 @@ def start_transaction(
     remove_nodes: Optional[list] = None,
     optional_nodes: Optional[list] = None,
     txn_id: Optional[int] = None,
-    timeout: float = 300.0
+    timeout: float = TRANSACTION_TIMEOUT
 ):
     """Start internal CMAPI transaction.
 
@@ -78,7 +95,7 @@ def start_transaction(
     :param txn_id: id for transaction to start, defaults to None
     :type txn_id: Optional[int], optional
     :param timeout: time in seconds for cmapi transaction lock before it ends
-                    automatically, defaults to 300
+                    automatically, defaults to TRANSACTION_TIMEOUT
     :type timeout: float, optional
     :return: (success, txn_id, nodes)
     :rtype: tuple[bool, int, list[str]]
@@ -172,7 +189,7 @@ def start_transaction(
                     # conditions where that is the desired behavior here.
                     if int(r.status_code / 100) == 4:
                         logging.debug(
-                             'Got a 4xx error while beginning transaction '
+                             'Got a {r.status_code} error while beginning transaction '
                             f'with response text {r.text}'
                         )
                         break  # TODO: useless, got break in finally statement
@@ -315,8 +332,7 @@ def broadcast_new_config(
                                defaults to DEFAULT_SM_CONF_PATH
     :param test_mode: for test purposes, defaults to False TODO: remove
     :param nodes: nodes list for config put, defaults to None
-    :param timeout: timeout passing to gracefully stop DMLProc TODO: for next
-                    releases. Could affect all logic of broadcacting new config
+    :param timeout: timeout passing to gracefully stop DMLProc process,
     :param distribute_secrets: flag to distribute secrets to nodes
     :param stateful_config_dict: stateful config update dict to distribute to nodes
     :raises CMAPIBasicError: If Broadcasting config to nodes failed with errors
@@ -332,7 +348,7 @@ def broadcast_new_config(
     headers = {'x-api-key': key}
     if stateful_config_dict:
         body = {
-            'timeout': 300,
+            'timeout': DMLPROC_SHUTDOWN_TIMEOUT if timeout is None else timeout,
             'stateful_config_dict': stateful_config_dict,
             'only_stateful_config': True,
         }
@@ -348,7 +364,7 @@ def broadcast_new_config(
         body = {
             'manager': root.find('./ClusterManager').text,
             'revision': root.find('./ConfigRevision').text,
-            'timeout': 300,
+            'timeout': DMLPROC_SHUTDOWN_TIMEOUT if timeout is None else timeout,
             'config': config_text,
             'mcs_config_filename': cs_config_filename,
             'sm_config_filename': sm_config_filename,
@@ -386,7 +402,7 @@ def broadcast_new_config(
         async with create_traced_async_session() as session:
             try:
                 async with session.put(
-                    url, headers=headers, json=body, ssl=False, timeout=120
+                    url, headers=headers, json=body, ssl=False, timeout=LONG_REQUEST_TIMEOUT
                 ) as response:
                     resp_json =  await response.json(encoding='utf-8')
                     response.raise_for_status()
@@ -831,16 +847,16 @@ def if_primary_restart(
         logging.error("if_primary_restart(): failed to start the cluster.  Manual intervention is required.")
 
 
-def get_cej_info(config_root):
+def get_cej_info(config_root: etree._Element) -> Tuple[str, str, str, str]:
     """Get CEJ (Cross Engine Join) info.
 
     Get credentials from CrossEngineSupport section in Columnstore.xml .
     Decrypt CEJ user password if needed.
 
     :param config_root: config root element from Columnstore.xml file
-    :type config_root: lxml.Element
     :return: cej_host, cej_port, cej_username, cej_password
-    :rtype: tuple
+    :raises CEJError: if credentials are missing or password cannot be
+                      decrypted
     """
     #TODO: move this to cej.py?
     cej_node = config_root.find('./CrossEngineSupport')
@@ -850,8 +866,8 @@ def get_cej_info(config_root):
     cej_password = cej_node.find('./Password').text or ''
 
     if not cej_username:
-        logging.error(
-            'Columnstore.xml has an empty CrossEngineSupport.User tag'
+        raise CEJError(
+            'CrossEngineSupport User is not configured in Columnstore.xml.'
         )
     if not cej_password:
         logging.warning(
@@ -862,24 +878,48 @@ def get_cej_info(config_root):
         not CEJPasswordHandler.secretsfile_exists() and
         CEJPasswordHandler.is_password_encrypted(cej_password)
     ):
-        logging.error(
-            'CrossengineSupport password seems to be encrypted '
-            'but no .secrets file exist. May be it\'s eventually removed.'
+        raise CEJError(
+            'CrossEngineSupport password appears to be encrypted '
+            'but no .secrets file exists.'
         )
-
 
     if CEJPasswordHandler.secretsfile_exists() and cej_password:
         if CEJPasswordHandler.is_password_encrypted(cej_password):
             cej_password = CEJPasswordHandler.decrypt_password(cej_password)
         else:
-            logging.error(
-                'CrossengineSupport password seems to be unencrypted but '
+            logging.warning(
+                'CrossEngineSupport password seems to be unencrypted but '
                 '.secrets file exist. May be .secrets file generated by '
                 'mistake or password left encrypted after using cskeys '
                 'utility.'
             )
 
     return cej_host, cej_port, cej_username, cej_password
+
+
+def validate_cej_credentials(config: str = DEFAULT_MCS_CONF_PATH) -> None:
+    """Validate that Cross-Engine credentials are configured and functional.
+
+    Uses get_cej_info (which leverages CEJPasswordHandler for decryption)
+    to verify that CrossEngineSupport credentials are present and valid.
+    Raises CMAPIBasicError if the credentials are missing or corrupt.
+
+    :param config: columnstore xml config file path,
+                   defaults to DEFAULT_MCS_CONF_PATH
+    :type config: str
+    :raises CMAPIBasicError: if credentials are missing or corrupt
+    """
+    nc = NodeConfig()
+    root = nc.get_current_config_root(config)
+
+    try:
+        get_cej_info(root)
+    except CEJError as exc:
+        raise CMAPIBasicError(
+            'ColumnStore failed to start due to invalid or missing '
+            'Cross-Engine credentials. '
+            f'Details: {exc.message}'
+        ) from exc
 
 
 def system_ready(config_filename=DEFAULT_MCS_CONF_PATH):
@@ -893,11 +933,10 @@ def system_ready(config_filename=DEFAULT_MCS_CONF_PATH):
     """
     nc = NodeConfig()
     root = nc.get_current_config_root(config_filename)
-    host, port, username, password = get_cej_info(root)
-
-    if username is None:
-        # Second False indicates not to retry inside calling function's
-        # retry loop
+    try:
+        host, port, username, password = get_cej_info(root)
+    except CEJError as exc:
+        logging.error("system_ready(): %s", exc)
         return False, False
 
     cmd = (
@@ -909,8 +948,7 @@ def system_ready(config_filename=DEFAULT_MCS_CONF_PATH):
                           "\"SELECT mcssystemready();\""
     )
 
-    import subprocess
-    ret = subprocess.run(cmd, stdout=subprocess.PIPE, shell = True)
+    ret = subprocess.run(cmd, stdout=subprocess.PIPE, shell=True, check=False)
     if ret.returncode == 0:
         response = ret.stdout.decode("utf-8").strip()
         if response == '1':

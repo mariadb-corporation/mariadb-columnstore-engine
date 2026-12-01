@@ -145,7 +145,7 @@ boost::mutex bppLock;
 boost::mutex djMutex;                             // lock for djLock, lol.
 std::map<uint64_t, boost::shared_mutex*> djLock;  // djLock synchronizes destroy and joiner msgs, see bug 2619
 
-volatile int32_t asyncCounter;
+std::atomic<int32_t> asyncCounter;
 const int asyncMax = 20;  // current number of asynchronous loads
 
 struct preFetchCond
@@ -475,13 +475,13 @@ void loadBlock(uint64_t lbid, QueryContext v, uint32_t t, int compType, void* bu
                VSSCache* vssCache)
 {
   bool flg = false;
-  BRM::OID_t oid;
+  BRM::OID_t oid = 0;
   BRM::VER_t txn = (BRM::VER_t)t;
   uint16_t dbRoot = 0;
   uint32_t partitionNum = 0;
   uint16_t segmentNum = 0;
-  int rc;
-  BRM::VER_t ver;
+  int rc = 0;
+  BRM::VER_t ver = 0;
   blockCacheClient bc(*BRPp[cacheNum(lbid)]);
   char file_name[WriteEngine::FILE_NAME_SIZE] = {0};
   char* fileNamePtr = file_name;
@@ -858,8 +858,8 @@ struct AsynchLoader
     {
       sendThread->abort();
       cerr << "AsynchLoader caught loadBlock exception: " << ex.what() << endl;
-      idbassert(asyncCounter > 0);
-      (void)atomicops::atomicDec(&asyncCounter);
+      idbassert(asyncCounter.load() > 0);
+      asyncCounter.fetch_sub(1, std::memory_order_relaxed);
       mutex->lock();
       --(*busyLoaders);
       mutex->unlock();
@@ -874,8 +874,8 @@ struct AsynchLoader
       sendThread->abort();
       cerr << "AsynchLoader caught unknown exception: " << endl;
       // FIXME Use a locked processor primitive?
-      idbassert(asyncCounter > 0);
-      (void)atomicops::atomicDec(&asyncCounter);
+      idbassert(asyncCounter.load() > 0);
+      asyncCounter.fetch_sub(1, std::memory_order_relaxed);
       mutex->lock();
       --(*busyLoaders);
       mutex->unlock();
@@ -885,8 +885,8 @@ struct AsynchLoader
       return;
     }
 
-    idbassert(asyncCounter > 0);
-    (void)atomicops::atomicDec(&asyncCounter);
+    idbassert(asyncCounter.load() > 0);
+    asyncCounter.fetch_sub(1, std::memory_order_relaxed);
     mutex->lock();
 
     if (cached)
@@ -919,8 +919,8 @@ void loadBlockAsync(uint64_t lbid, const QueryContext& c, uint32_t txn, int comp
                     VSSCache* vssCache)
 {
   blockCacheClient bc(*BRPp[cacheNum(lbid)]);
-  bool vbFlag;
-  BRM::VER_t ver;
+  bool vbFlag = false;
+  BRM::VER_t ver = 0;
   VSSCache::iterator it;
 
   if (vssCache)
@@ -943,12 +943,10 @@ void loadBlockAsync(uint64_t lbid, const QueryContext& c, uint32_t txn, int comp
     return;
 
   /* a quick and easy stand-in for a threadpool for loaders */
-  atomicops::atomicMb();
-
-  if (asyncCounter >= asyncMax)
+  if (asyncCounter.load(std::memory_order_relaxed) >= asyncMax)
     return;
 
-  (void)atomicops::atomicInc(&asyncCounter);
+  asyncCounter.fetch_add(1, std::memory_order_relaxed);
 
   boost::mutex::scoped_lock sl(*m);
 
@@ -961,8 +959,8 @@ void loadBlockAsync(uint64_t lbid, const QueryContext& c, uint32_t txn, int comp
   catch (boost::thread_resource_error& e)
   {
     cerr << "AsynchLoader: caught a thread resource error, need to lower asyncMax\n";
-    idbassert(asyncCounter > 0);
-    (void)atomicops::atomicDec(&asyncCounter);
+    idbassert(asyncCounter.load() > 0);
+    asyncCounter.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
@@ -2251,7 +2249,8 @@ namespace primitiveprocessor
 PrimitiveServer::PrimitiveServer(int serverThreads, int serverQueueSize, int processorWeight,
                                  int /*processorQueueSize*/, bool rotatingDestination, uint32_t BRPBlocks,
                                  int BRPThreads, int cacheCount, int maxBlocksPerRead, int readAheadBlocks,
-                                 uint32_t deleteBlocks, bool ptTrace, double prefetch, uint64_t /*smallSide*/)
+                                 uint32_t deleteBlocks, bool ptTrace, double prefetch, uint64_t /*smallSide*/,
+                                 int maxPct, int aggPct, std::atomic<bool>* dieFlag)
  : fServerThreads(serverThreads)
  , fServerQueueSize(serverQueueSize)
  , fProcessorWeight(processorWeight)
@@ -2260,6 +2259,9 @@ PrimitiveServer::PrimitiveServer(int serverThreads, int serverQueueSize, int pro
  , fRotatingDestination(rotatingDestination)
  , fPTTrace(ptTrace)
  , fPrefetchThreshold(prefetch)
+ , fMaxPct(maxPct)
+ , fAggPct(aggPct)
+ , fDieFlag(dieFlag)
 {
   fCacheCount = cacheCount;
   fServerpool.setMaxThreads(fServerThreads);
@@ -2272,7 +2274,7 @@ PrimitiveServer::PrimitiveServer(int serverThreads, int serverQueueSize, int pro
   // that can reschedule jobs, and an unlimited non-blocking queue
   fOOBPool.reset(new threadpool::PriorityThreadPool(1, 5, 0, 0, 1));
 
-  asyncCounter = 0;
+  asyncCounter.store(0, std::memory_order_relaxed);
 
   brm = new DBRM();
 
@@ -2291,7 +2293,7 @@ PrimitiveServer::PrimitiveServer(int serverThreads, int serverQueueSize, int pro
             "downward."
          << endl;
     mlp->logMessage(logging::M0045, logging::Message::Args(), true);
-    exit(1);
+    exit(1); // it's ok to use exit(3) here, PrimitiveServer ctor called only from the main thread
   }
 }
 
@@ -2350,7 +2352,14 @@ void PrimitiveServer::start(Service* service, utils::USpaceSpinLock& startupRace
         }
       });
 
-  fServerpool.wait();
+  //...Start the thread to monitor our memory usage
+  new boost::thread(utils::MonitorProcMem(fMaxPct, fAggPct, 28, fDieFlag));
+
+  bool allDone = false;
+  while (!allDone && !fDieFlag->load(std::memory_order_relaxed))
+  {
+    allDone = fServerpool.waitFor(boost::chrono::seconds{1});
+  }
 
   cerr << "PrimitiveServer::start() exiting!" << endl;
 }

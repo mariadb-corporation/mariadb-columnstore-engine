@@ -128,7 +128,7 @@ WriteEngineWrapper::~WriteEngineWrapper()
 
 /**@brief Perform upfront initialization
  */
-/* static */ void WriteEngineWrapper::init(unsigned subSystemID)
+/* static */ void WriteEngineWrapper::init(unsigned subSystemID, std::atomic<bool>* dieFlag)
 {
   SimpleSysLog::instance()->setLoggingID(logging::LoggingID(subSystemID));
   Config::initConfigCache();
@@ -164,7 +164,7 @@ WriteEngineWrapper::~WriteEngineWrapper()
   //--------------------------------------------------------------------------
   if (maxPct > 0 || IDBPolicy::useHdfs())
   {
-    new boost::thread(utils::MonitorProcMem(maxPct, checkPct, subSystemID));
+    new boost::thread(utils::MonitorProcMem(maxPct, checkPct, subSystemID, dieFlag));
   }
 }
 
@@ -1392,6 +1392,7 @@ int WriteEngineWrapper::insertColumnRecs(
     if (bFirstExtentOnThisPM)
     {
       std::vector<BRM::CreateStripeColumnExtentsArgIn> cols;
+      cols.reserve(colStructList.size());
       BRM::CreateStripeColumnExtentsArgIn createStripeColumnExtentsArgIn;
 
       for (i = 0; i < colStructList.size(); i++)
@@ -2202,6 +2203,7 @@ int WriteEngineWrapper::insertColumnRecsBinary(
     {
       // cout << "bFirstExtentOnThisPM is " << bFirstExtentOnThisPM << endl;
       std::vector<BRM::CreateStripeColumnExtentsArgIn> cols;
+      cols.reserve(colStructList.size());
       BRM::CreateStripeColumnExtentsArgIn createStripeColumnExtentsArgIn;
 
       for (i = 0; i < colStructList.size(); i++)

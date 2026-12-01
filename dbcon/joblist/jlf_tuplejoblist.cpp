@@ -246,9 +246,30 @@ void constructJoinedRowGroup(RowGroup& rg, uint32_t large, uint32_t prev, bool r
   if (root == false)  // not root
   {
     vector<uint32_t>& joinKeys = jobInfo.tableJoinMap[make_pair(large, prev)].fLeftKeys;
+    // Reserve space for vectors (estimate based on join keys + tables)
+    size_t estimatedSize = joinKeys.size() + tableSet.size() * 8;  // rough estimate
+    pos.reserve(estimatedSize + 1);
+    oids.reserve(estimatedSize);
+    keys.reserve(estimatedSize);
+    scale.reserve(estimatedSize);
+    precision.reserve(estimatedSize);
+    types.reserve(estimatedSize);
+    csNums.reserve(estimatedSize);
 
     for (vector<uint32_t>::iterator i = joinKeys.begin(); i != joinKeys.end(); i++)
       addColumnToRG(*i, pos, oids, keys, scale, precision, types, csNums, jobInfo);
+  }
+  else
+  {
+    // Reserve space for vectors when root
+    size_t estimatedSize = tableSet.size() * 8;  // rough estimate
+    pos.reserve(estimatedSize + 1);
+    oids.reserve(estimatedSize);
+    keys.reserve(estimatedSize);
+    scale.reserve(estimatedSize);
+    precision.reserve(estimatedSize);
+    types.reserve(estimatedSize);
+    csNums.reserve(estimatedSize);
   }
 
   // -- followed by the columns in select or expression
@@ -346,6 +367,16 @@ void adjustLastStep(JobStepVector& querySteps, DeliveredTableMap& deliverySteps,
   vector<CalpontSystemCatalog::ColDataType> types;
   vector<uint32_t> csNums;
   pos.push_back(2);
+
+  // Reserve space for all vectors
+  size_t vSize = v.size();
+  pos.reserve(vSize + 1);
+  oids.reserve(vSize);
+  keys.reserve(vSize);
+  types.reserve(vSize);
+  csNums.reserve(vSize);
+  scale.reserve(vSize);
+  precision.reserve(vSize);
 
   for (unsigned i = 0; i < v.size(); i++)
   {
@@ -602,6 +633,16 @@ void addProjectStepsToBps(TableInfoMap::iterator& mit, BatchPrimitive* bps, JobI
   psv.insert(psv.begin(), keySteps.begin(), keySteps.end());  // add joinkeys to project
   psv.insert(psv.end(), expSteps.begin(), expSteps.end());    // add expressions to project
   set<uint32_t> seenCols;                                     // columns already processed
+
+  // Reserve space for output rowgroup vectors (psv.size() + fjKeys is upper bound)
+  size_t estimatedSize = psv.size() + fjKeys.size();
+  pos.reserve(estimatedSize + 1);
+  oids.reserve(estimatedSize);
+  keys.reserve(estimatedSize);
+  scale.reserve(estimatedSize);
+  precision.reserve(estimatedSize);
+  types.reserve(estimatedSize);
+  csNums.reserve(estimatedSize);
 
   // for passthru conversion
   // passthru is disabled (default lastTupleId to -1) unless the TupleBPS::bop is BOP_AND.
@@ -1109,6 +1150,9 @@ bool combineJobStepsByTable(TableInfoMap::iterator& mit, JobInfo& jobInfo)
 
     // rowgroup has the joinkeys and selected columns
     // this is the expected output of this table
+    if (bps == NULL)
+      throw runtime_error("BatchPrimitiveProcessor (BPS) was not properly initialized for the table.");
+
     rgOut = bps->getOutputRowGroup();
 
     // add token joins
@@ -1294,6 +1338,16 @@ bool combineJobStepsByTable(TableInfoMap::iterator& mit, JobInfo& jobInfo)
         vector<uint32_t> csNums;
         pos.push_back(2);
 
+        // Reserve space for all vectors
+        size_t tisSize = tis.size();
+        pos.reserve(tisSize + 1);
+        oids.reserve(tisSize);
+        keys.reserve(tisSize);
+        types.reserve(tisSize);
+        csNums.reserve(tisSize);
+        scale.reserve(tisSize);
+        precision.reserve(tisSize);
+
         for (unsigned i = 0; i < tis.size(); i++)
         {
           pos.push_back(pos.back() + tis[i].width);
@@ -1373,10 +1427,14 @@ bool addFunctionJoin(vector<uint32_t>& joinedTables, JobStepVector& joinSteps, s
       continue;  // both connected, will be a cycle if added.
 
     if (nodeSet.find(tid1) == nodeSet.end() && nodeSet.find(tid2) == nodeSet.end())
+    {
       continue;  // both isolated, wait until one is connected.
+    }
 
     if (tables.find(tid1) == tables.end() || tables.find(tid2) == tables.end())
+    {
       continue;  // sub-query case
+    }
 
     // one & only one is already connected
     pair<uint32_t, uint32_t> p(tid1, tid2);
@@ -5211,7 +5269,203 @@ SJSTEP unionQueries(JobStepVector& queries, uint64_t distinctUnionNum, JobInfo& 
 
   return SJSTEP(unionStep);
 }
+SJSTEP recursiveUnionQueries(JobStepVector& queries, uint64_t distinctUnionNum, JobInfo& jobInfo,
+                             JobStepVector& recurQueries, uint32_t keyCount)
+{
+  vector<RowGroup> inputRGs;
+  vector<bool> distinct;
+  uint64_t colCount = jobInfo.deliveredCols.size();
 
+  vector<uint32_t> oids;
+  vector<uint32_t> keys;
+  vector<uint32_t> scale;
+  vector<uint32_t> precision;
+  vector<uint32_t> width;
+  vector<CalpontSystemCatalog::ColDataType> types;
+  vector<uint32_t> csNums;
+  JobStepAssociation jsaToUnion;
+
+  // bug4388, share code with connector for column type coversion
+  vector<vector<CalpontSystemCatalog::ColType>> queryColTypes;
+
+  for (uint64_t j = 0; j < colCount; ++j)
+    queryColTypes.push_back(vector<CalpontSystemCatalog::ColType>(queries.size() + recurQueries.size()));
+
+  for (uint64_t i = 0; i < queries.size(); i++)
+  {
+    SJSTEP& spjs = queries[i];
+    TupleDeliveryStep* tds = dynamic_cast<TupleDeliveryStep*>(spjs.get());
+
+    if (tds == NULL)
+    {
+      throw runtime_error("Not a deliverable step.");
+    }
+
+    const RowGroup& rg = tds->getDeliveredRowGroup();
+    inputRGs.push_back(rg);
+
+    const vector<uint32_t>& scaleIn = rg.getScale();
+    const vector<uint32_t>& precisionIn = rg.getPrecision();
+    const vector<CalpontSystemCatalog::ColDataType>& typesIn = rg.getColTypes();
+    const vector<uint32_t>& csNumsIn = rg.getCharsetNumbers();
+
+    for (uint64_t j = 0; j < colCount; ++j)
+    {
+      queryColTypes[j][i].colDataType = typesIn[j];
+      queryColTypes[j][i].charsetNumber = csNumsIn[j];
+      queryColTypes[j][i].scale = scaleIn[j];
+      queryColTypes[j][i].precision = precisionIn[j];
+      queryColTypes[j][i].colWidth = rg.getColumnWidth(j);
+    }
+
+    if (i == 0)
+    {
+      const vector<uint32_t>& oidsIn = rg.getOIDs();
+      const vector<uint32_t>& keysIn = rg.getKeys();
+      oids.insert(oids.end(), oidsIn.begin(), oidsIn.begin() + colCount);
+      keys.insert(keys.end(), keysIn.begin(), keysIn.begin() + colCount);
+    }
+
+    // if all union types are UNION_ALL, distinctUnionNum is 0.
+    distinct.push_back(distinctUnionNum > i);
+
+    AnyDataListSPtr spdl(new AnyDataList());
+    RowGroupDL* dl = new RowGroupDL(1, jobInfo.fifoSize);
+    spdl->rowGroupDL(dl);
+    dl->OID(CNX_VTABLE_ID);
+    JobStepAssociation jsa;
+    jsa.outAdd(spdl);
+    spjs->outputAssociation(jsa);
+    jsaToUnion.outAdd(spdl);
+  }
+
+  for (uint64_t i = 0; i < recurQueries.size(); i++)
+  {
+    SJSTEP spjs = recurQueries[i];
+    TupleDeliveryStep* tds = dynamic_cast<TupleDeliveryStep*>(spjs.get());
+
+    if (tds == nullptr)
+    {
+      throw runtime_error("Not a deliverable step.");
+    }
+
+    const RowGroup& rg = tds->getDeliveredRowGroup();
+    inputRGs.push_back(rg);
+
+    const vector<uint32_t>& scaleIn = rg.getScale();
+    const vector<uint32_t>& precisionIn = rg.getPrecision();
+    const vector<CalpontSystemCatalog::ColDataType>& typesIn = rg.getColTypes();
+    const vector<uint32_t>& csNumsIn = rg.getCharsetNumbers();
+
+    for (uint64_t j = 0; j < colCount; ++j)
+    {
+      queryColTypes[j][i + queries.size()].colDataType = typesIn[j];
+      queryColTypes[j][i + queries.size()].charsetNumber = csNumsIn[j];
+      queryColTypes[j][i + queries.size()].scale = scaleIn[j];
+      queryColTypes[j][i + queries.size()].precision = precisionIn[j];
+      queryColTypes[j][i + queries.size()].colWidth = rg.getColumnWidth(j);
+    }
+
+    // if all union types are UNION_ALL, distinctUnionNum is 0.
+    distinct.push_back(distinctUnionNum > i);
+
+    // mostly should have initialised DLs hence the change
+    if (i < recurQueries.size() - 1)
+    {
+      AnyDataListSPtr spdl = spjs->outputAssociation().outAt(0);
+      spdl->rowGroupDL()->setNumConsumers(2);
+      jsaToUnion.outAdd(spdl);
+    }
+    else
+    {
+      AnyDataListSPtr spdl(new AnyDataList());
+      RowGroupDL* dl = new RowGroupDL(1, jobInfo.fifoSize);
+      spdl->rowGroupDL(dl);
+      dl->OID(CNX_VTABLE_ID);
+      JobStepAssociation jsa;
+      jsa.outAdd(spdl);
+      spjs->outputAssociation(jsa);
+      jsaToUnion.outAdd(spdl);
+    }
+  }
+
+  AnyDataListSPtr spdl(new AnyDataList());
+  RowGroupDL* dl = new RowGroupDL(1, jobInfo.fifoSize);
+  spdl->rowGroupDL(dl);
+  dl->OID(CNX_VTABLE_ID);
+  JobStepAssociation jsa;
+  jsa.outAdd(spdl);
+  TupleRecursiveUnion* unionStep = new TupleRecursiveUnion(CNX_VTABLE_ID, jobInfo, keyCount);
+  unionStep->inputAssociation(jsaToUnion);
+  unionStep->outputAssociation(jsa);
+
+  // This return code in the call to convertUnionColType() below would
+  // always be 0. This is because convertUnionColType() is also called
+  // in the connector code in getSelectPlan() which handle
+  // the non-zero return code scenarios from this function call and error
+  // out, in which case, the execution does not even get to ExeMgr.
+  unsigned int dummyUnionedTypeRc = 0;
+
+  // get unioned column types
+  for (uint64_t j = 0; j < colCount; ++j)
+  {
+    CalpontSystemCatalog::ColType colType =
+        CalpontSystemCatalog::ColType::convertUnionColType(queryColTypes[j], dummyUnionedTypeRc);
+    types.push_back(colType.colDataType);
+    csNums.push_back(colType.charsetNumber);
+    scale.push_back(colType.scale);
+    precision.push_back(colType.precision);
+    width.push_back(colType.colWidth);
+  }
+
+  vector<uint32_t> pos;
+  pos.push_back(2);
+
+  for (uint64_t i = 0; i < oids.size(); ++i)
+    pos.push_back(pos[i] + width[i]);
+
+  unionStep->setInputRowGroups(inputRGs);
+  unionStep->setDistinctFlags(distinct);
+  unionStep->setOutputRowGroup(
+      RowGroup(oids.size(), pos, oids, keys, types, csNums, scale, precision, jobInfo.stringTableThreshold));
+
+  unionStep->recursiveSteps(recurQueries);
+  // Fix for bug 4388 adjusts the result type at connector side, this workaround is obsolete.
+  // bug 3067, update the returned column types.
+  // This is a workaround as the connector always uses the first query' returned columns.
+  // ct.colDataType = types[i];
+  // ct.scale = scale[i];
+  // ct.colWidth = width[i];
+
+  for (size_t i = 0; i < jobInfo.deliveredCols.size(); i++)
+  {
+    CalpontSystemCatalog::ColType ct = jobInfo.deliveredCols[i]->resultType();
+    // XXX remove after connector change
+    ct.colDataType = types[i];
+    ct.scale = scale[i];
+    ct.colWidth = width[i];
+
+    // varchar/varbinary column width has been fudged, see fudgeWidth in jlf_common.cpp.
+    if (ct.colDataType == CalpontSystemCatalog::VARCHAR)
+      ct.colWidth--;
+    else if (ct.colDataType == CalpontSystemCatalog::VARBINARY)
+      ct.colWidth -= 2;
+
+    jobInfo.deliveredCols[i]->resultType(ct);
+  }
+
+  if (jobInfo.trace)
+  {
+    cout << boldStart << "\ninput RGs: (distinct=" << distinctUnionNum << ")\n" << boldStop;
+
+    for (vector<RowGroup>::iterator i = inputRGs.begin(); i != inputRGs.end(); i++)
+      cout << i->toString() << endl << endl;
+
+    cout << boldStart << "output RG:\n" << boldStop << unionStep->getDeliveredRowGroup().toString() << endl;
+  }
+
+  return SJSTEP(unionStep);
+}
 }  // namespace joblist
 
 #ifdef __clang__

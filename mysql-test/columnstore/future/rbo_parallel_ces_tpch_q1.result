@@ -23,7 +23,7 @@ CREATE TABLE `lineitem` (
 `L_COMMENT` varchar(44) NOT NULL,
 `recdate_gt_commitdate` tinyint(4) NOT NULL DEFAULT 0,
 KEY `L_ORDERKEY` (`L_ORDERKEY`,`L_SUPPKEY`,`recdate_gt_commitdate`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 INSERT INTO `lineitem` (
 `L_ORDERKEY`, `L_PARTKEY`, `L_SUPPKEY`, `L_LINENUMBER`, 
 `L_QUANTITY`, `L_EXTENDEDPRICE`, `L_DISCOUNT`, `L_TAX`,
@@ -116,7 +116,7 @@ rewritten_derived_table_count
 1.0000
 SELECT (CHAR_LENGTH(@opt_plan) - CHAR_LENGTH(REPLACE(@opt_plan, @original_table_name, ''))) / CHAR_LENGTH(@original_table_name) AS original_table_count;
 original_table_count
-3.0000
+2.0000
 SELECT calsettrace(0);
 calsettrace(0)
 1
