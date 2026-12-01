@@ -64,9 +64,11 @@ class ThreadPoolGroup
   }
   ~ThreadPoolGroup()
   {
-    for (std::list<boost::thread*>::iterator it = threads.begin(), end = threads.end(); it != end; ++it)
+    for (auto* thread : threads)
     {
-      delete *it;
+      // False positive: `delete` frees the pointee; the list node stays valid.
+      // @infer-ignore USE_AFTER_DELETE
+      delete thread;
     }
   }
 
@@ -248,6 +250,7 @@ class ThreadPool
   /** @brief wait on all the threads to complete
    */
   EXPORT void wait();
+  EXPORT bool waitFor(boost::chrono::microseconds timeout_us);
 
   /** @brief Wait for a specific thread
    */
@@ -361,7 +364,7 @@ class ThreadPool
   boost::mutex fInitMutex;
   boost::mutex fPruneMutex;
   boost::condition_variable fPruneThreadEnd;
-  boost::thread* fPruneThread;
+  boost::thread* fPruneThread{nullptr};
   std::stack<boost::thread::id> fPruneThreads;  // A list of stale thread IDs to be joined
 };
 

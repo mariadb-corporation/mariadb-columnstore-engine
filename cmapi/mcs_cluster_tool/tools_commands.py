@@ -1,12 +1,11 @@
 import logging
 import os
 import secrets
+import shlex
 import sys
 import time
 from datetime import datetime, timedelta
 from typing import Optional
-import ast
-from collections import Counter
 
 import requests
 import typer
@@ -20,25 +19,37 @@ from rich.table import Table
 
 from cmapi_server.constants import (
     CMAPI_CONF_PATH,
-    CMAPI_PORT,
     MCS_DATA_PATH,
     MCS_SECRETS_FILENAME,
     REQUEST_TIMEOUT,
     TRANSACTION_TIMEOUT,
 )
 from cmapi_server.controllers.api_clients import (
-    AppControllerClient, ClusterControllerClient, NodeControllerClient
+    ClusterControllerClient, NodeControllerClient
 )
-from cmapi_server.exceptions import CEJError, CMAPIBasicError
+from cmapi_server.exceptions import CEJError
 from cmapi_server.handlers.cej import CEJPasswordHandler
-from cmapi_server.helpers import get_active_nodes, get_config_parser
+from cmapi_server.helpers import get_active_nodes, get_cej_info, get_config_parser, get_current_key
 from cmapi_server.managers.transaction import TransactionManager
 from cmapi_server.managers.upgrade.utils import ComparableVersion
 from cmapi_server.process_dispatchers.base import BaseDispatcher
-from mcs_cluster_tool.constants import MCS_COLUMNSTORE_REVIEW_SH, INSTALL_ES_LOG_FILEPATH
+from mcs_cluster_tool.constants import MCS_COLUMNSTORE_REVIEW_SH
 from mcs_cluster_tool.decorators import handle_output
 from mcs_cluster_tool.helpers import cook_sh_arg
-
+from mcs_cluster_tool.install_es_helpers import (
+    INSTALL_ES_CMAPI_UPGRADE_SLEEP,
+    INSTALL_ES_LONG_TRANSACTION_TIMEOUT,
+    build_node_status_table,
+    call_upgrade_agents_on_all_nodes,
+    get_current_versions,
+    run_node_step_on_cluster,
+    setup_install_es_logging,
+    stop_upgrade_agents_on_cluster,
+    validate_cej_preupgrade,
+    validate_es_token_and_version,
+    wait_for_cmapi_ready,
+    wait_for_upgrade_agents_ready,
+)
 
 
 logger = logging.getLogger('mcs_cli')
@@ -528,6 +539,106 @@ def healthcheck():
     raise typer.Exit(code=0)
 
 
+def precheck_replication(active_nodes: list, console: Console) -> bool:
+    """Check MariaDB replication status on non-primary nodes before install_es.
+
+    Returns True if the precheck passed or was skipped (single-node cluster).
+    Returns False if replication issues are detected on any replica node.
+    """
+    from mcs_node_control.models.node_config import NodeConfig
+
+    if len(active_nodes) <= 1:
+        console.print(
+            '[yellow]Single-node cluster detected. Skipping replication precheck.[/yellow]'
+        )
+        return True
+
+    nc = NodeConfig()
+    root = nc.get_current_config_root()
+    primary_node_el = root.find('./PrimaryNode')
+    primary_node = primary_node_el.text if primary_node_el is not None else None
+
+    try:
+        _, port, username, password = get_cej_info(root)
+    except CEJError as exc:
+        console.print(
+            f'[yellow]Replication precheck skipped: cannot read CEJ credentials: {exc.message}[/yellow]'
+        )
+        return True
+
+    non_primary_nodes = [n for n in active_nodes if n != primary_node]
+    if not non_primary_nodes:
+        console.print(
+            '[yellow]No non-primary nodes identified for replication precheck.[/yellow]'
+        )
+        return True
+
+    console.print('Checking replication status on non-primary nodes...')
+    issues = []
+    for node in non_primary_nodes:
+        cmd = (
+            f'MYSQL_PWD={shlex.quote(password)} /usr/bin/mariadb -h {shlex.quote(node)}'
+            f' -P {shlex.quote(str(port))}'
+            f' -u {shlex.quote(username)}'
+            f' --password={shlex.quote(password)}'
+            f' -sN -e "SHOW REPLICA STATUS\\G;"'
+        )
+        success, output = BaseDispatcher.exec_command(cmd)
+
+        if not success:
+            issues.append(f'Node {node}: failed to connect or run SHOW REPLICA STATUS')
+            continue
+
+        if not output.strip():
+            console.print(
+                f'[yellow]  Node {node}: replication not configured (empty replica status)[/yellow]'
+            )
+            continue
+
+        # Parse vertical output lines of the form "             Field: Value"
+        fields: dict = {}
+        for line in output.splitlines():
+            if ':' in line:
+                key, _, val = line.partition(':')
+                fields[key.strip()] = val.strip()
+
+        io_running = fields.get('Replica_IO_Running') or fields.get('Slave_IO_Running', '')
+        sql_running = fields.get('Replica_SQL_Running') or fields.get('Slave_SQL_Running', '')
+        last_io_error = fields.get('Last_IO_Error', '')
+        last_sql_error = fields.get('Last_SQL_Error', '')
+        seconds_behind = (
+            fields.get('Seconds_Behind_Master') or fields.get('Seconds_Behind_Source', '')
+        )
+
+        node_issues = []
+        if io_running.lower() != 'yes':
+            node_issues.append(f'IO thread not running (status: {io_running!r})')
+        if sql_running.lower() != 'yes':
+            node_issues.append(f'SQL thread not running (status: {sql_running!r})')
+        if last_io_error:
+            node_issues.append(f'IO error: {last_io_error}')
+        if last_sql_error:
+            node_issues.append(f'SQL error: {last_sql_error}')
+        if seconds_behind and seconds_behind not in ('NULL', '0'):
+            node_issues.append(f'Replication lag: {seconds_behind}s behind source')
+
+        if node_issues:
+            issues.append(f'Node {node}: ' + '; '.join(node_issues))
+        else:
+            console.print(
+                f'[green]  Node {node}: replication OK '
+                f'(IO: {io_running}, SQL: {sql_running})[/green]'
+            )
+
+    if issues:
+        console.print('[yellow]Replication precheck warnings:[/yellow]')
+        for issue in issues:
+            console.print(f'[yellow]  - {issue}[/yellow]')
+        return False
+
+    return True
+
+
 @handle_output
 def install_es(
     token: Annotated[
@@ -550,7 +661,33 @@ def install_es(
         bool,
         typer.Option(
             '--ignore-mismatch',
-            help='Proceed even if nodes report different installed package versions (use majority as baseline).',
+            help=(
+                'Proceed even if nodes report different installed package versions '
+                '(use majority as baseline).'
+            ),
+            show_default=False
+        )
+    ] = False,
+    skip_cmapi: Annotated[
+        bool,
+        typer.Option(
+            '--skip-cmapi',
+            help=(
+                'Skip CMAPI upgrade/install entirely. Use when CMAPI does not '
+                'need to be updated (e.g. custom/latest CMAPI version already installed).'
+            ),
+            show_default=False
+        )
+    ] = False,
+    allow_cmapi_downgrade: Annotated[
+        bool,
+        typer.Option(
+            '--allow-cmapi-downgrade',
+            help=(
+                'Allow CMAPI to be downgraded when performing a downgrade. '
+                'By default, CMAPI will NOT be downgraded to prevent meeting '
+                'an already fixed issues and loss the new features.'
+            ),
             show_default=False
         )
     ] = False,
@@ -559,24 +696,24 @@ def install_es(
     [Beta]
     Install the specified MDB ES version.
     If the version is 'latest', it will upgrade to the latest tested version
-    available.
+    available for your OS.
     """
-    new_handler = logging.FileHandler(INSTALL_ES_LOG_FILEPATH, mode='w')
-    new_handler.setLevel(logging.DEBUG)
-    new_handler.setFormatter(logging.getLogger('mcs_cli').handlers[0].formatter)
-    for logger_name in ("", "mcs_cli"):
-        current_logger = logging.getLogger(logger_name)
-        current_logger.addHandler(new_handler)
+    setup_install_es_logging()
+    active_nodes = get_active_nodes()
+    node_api_client = NodeControllerClient()
+    cluster_api_client = ClusterControllerClient()
+
     console = Console()
     console.clear()
-    console.rule('[bold green][Beta] MariaDB ES Installer')
+    console.rule('[bold green][Beta] MariaDB ES Installer[/bold green]')
 
     console.print('This utility is now in Beta.', style='yellow underline')
     console.print(
         (
-            'Downgrades are supported up to MariaDB 10.6.9-5 and Columnstore 22.08.4.'
-            'Make sure you have a backup of your data before proceeding. '
-            'If you encounter any issues, please report them to MariaDB Support.'
+            'Make sure you have a backup of your data before proceeding.\n'
+            'If you encounter any issues, please report them to MariaDB Support.\n'
+            'NOTE: Downgrades are supported up to MariaDB 10.6.9-5 and Columnstore 22.08.4.\n'
+            '      Not supported through major versions, e.g. 11.4.xx -> 10.6.xx or 11.8.xx -> 11.4.xx.'
         ),
         style='underline'
     )
@@ -590,118 +727,63 @@ def install_es(
         else:
             post_output.append(msg)
 
-    active_nodes = get_active_nodes()
+    # Pre-upgrade check: make sure CEJ (Cross-Engine Join) credentials are
+    # valid before touching anything. Newer versions refuse to start the
+    # cluster with broken/empty CEJ credentials, so a currently-working
+    # installation with invalid credentials must be fixed before upgrading.
+    validate_cej_preupgrade(console)
 
-    node_api_client = NodeControllerClient()
-    cluster_api_client = ClusterControllerClient()
-    app_api_client = AppControllerClient()
+    # Validate token and resolve target version
+    target_version = validate_es_token_and_version(
+        node_api_client, token, target_version, console
+    )
 
-
-    node_api_client.validate_es_token(token)
-    if target_version == 'latest':
-        response = node_api_client.get_latest_mdb_version()
-        target_version = response['latest_mdb_version']
-    else:
-        try:
-            node_api_client.validate_mdb_version(token, target_version, throw_real_exp=True)
-        except requests.exceptions.HTTPError as exc:
-            resp = exc.response
-            error_msg = str(exc)
-            if resp.status_code == 422:
-                try:
-                    resp_json = resp.json()
-                    error_msg = resp_json.get('error', resp_json)
-                except requests.exceptions.JSONDecodeError:
-                    error_msg = resp.text
-            console.print('ERROR:', style='red')
-            console.print(error_msg, style='underline')
-            console.rule()
-            raise typer.Exit(code=1)
-
-    # Retrieve current versions; if nodes are mismatched, prettify the server error.
-    # If --ignore-mismatch is passed we will continue, choosing the majority version
-    # of each package as the baseline "current" version.
-    try:
-        versions = cluster_api_client.get_versions()
-    except CMAPIBasicError as exc:  # custom API client error
-        msg = exc.message
-        mismatch_marker = 'Packages versions:'
-        if mismatch_marker in msg:
-            try:
-                dict_part = msg.split(mismatch_marker, 1)[1].strip()
-                packages_versions = ast.literal_eval(dict_part)
-            except Exception:  # pragma: no cover - defensive
-                # Could not parse, fall back to original behavior
-                console.print(f"[red]{msg}[/red]")
-                raise typer.Exit(code=1)
-
-            console.print('Detected package version mismatch across nodes:', style='yellow')
-            mismatch_table = Table('Node', 'Server', 'Columnstore', 'CMAPI')
-
-            server_vals = [v.get('server_version') for v in packages_versions.values()]
-            cs_vals = [v.get('columnstore_version') for v in packages_versions.values()]
-            cmapi_vals = [v.get('cmapi_version') for v in packages_versions.values()]
-            server_common = Counter(server_vals).most_common(1)[0][0] if server_vals else None
-            cs_common = Counter(cs_vals).most_common(1)[0][0] if cs_vals else None
-            cmapi_common = Counter(cmapi_vals).most_common(1)[0][0] if cmapi_vals else None
-
-            def style(val, common):
-                if val is None:
-                    return '[red]-[/red]'
-                return f'[green]{val}[/green]' if val == common else f'[red]{val}[/red]'
-
-            for node, vers in sorted(packages_versions.items()):
-                mismatch_table.add_row(
-                    node,
-                    style(vers.get('server_version'), server_common),
-                    style(vers.get('columnstore_version'), cs_common),
-                    style(vers.get('cmapi_version'), cmapi_common),
-                )
-            # Print after progress unless we're going to exit early
-            if not ignore_mismatch:
-                # No progress has started yet; render now and exit
-                console.print(mismatch_table)
-                console.print('[yellow]All nodes must have identical package versions before running install-es. '
-                               'Please align versions (upgrade/downgrade individual nodes) and retry, '
-                               'or rerun with --ignore-mismatch to force.[/yellow]')
-                raise typer.Exit(code=1)
-
-            console.print(mismatch_table)
-            # Forced continuation path
-            console.print(
-                (
-                    'Proceeding despite mismatch ( --ignore-mismatch ). Using majority versions '
-                    'as baseline.'
-                ),
-                style='yellow'
-            )
-            versions = {
-                'server_version': server_common or server_vals[0],
-                'columnstore_version': cs_common or cs_vals[0],
-                'cmapi_version': cmapi_common or cmapi_vals[0],
-            }
-        else:
-            # Not a mismatch we recognize; rethrow for decorator to handle
-            raise
+    # Retrieve current versions (handles mismatch display)
+    versions = get_current_versions(cluster_api_client, console, ignore_mismatch)
     mdb_curr_ver = versions['server_version']
     mcs_curr_ver = versions['columnstore_version']
     cmapi_curr_ver = versions['cmapi_version']
     mdb_curr_ver_comp = ComparableVersion(mdb_curr_ver)
     mdb_target_ver_comp = ComparableVersion(target_version)
 
-    console.print('Currently installed vesions:', style='green')
+    console.print('Currently installed versions:', style='green')
     table = Table('ES version', 'Columnstore version', 'CMAPI version')
     table.add_row(mdb_curr_ver, mcs_curr_ver, cmapi_curr_ver)
     console.print(table)
+
+    replication_ok = precheck_replication(active_nodes, console)
+    if not replication_ok:
+        proceed = typer.confirm(
+            'Replication issues detected on one or more nodes. '
+            'Proceeding may cause data loss or a broken cluster. Continue anyway?',
+            prompt_suffix=' ',
+            default=False,
+        )
+        if not proceed:
+            raise typer.Exit(code=1)
+
     is_downgrade = False
     if mdb_curr_ver_comp == mdb_target_ver_comp:
         console.print('[green]The target MariaDB ES version is already installed.[/green]')
         raise typer.Exit(code=0)
     elif mdb_curr_ver_comp > mdb_target_ver_comp:
+        # Prevent unsupported major-version downgrades, e.g. 11.8 -> 11.4
+        # or 11.4 -> 10.6.
+        curr_major = mdb_curr_ver_comp.version_nums[:2]
+        target_major = mdb_target_ver_comp.version_nums[:2]
+        if curr_major > target_major:
+            console.print('[red]ERROR:[/red] Major-version downgrades are not supported.')
+            console.print(
+                f'[red]Refusing to downgrade MariaDB ES {mdb_curr_ver} -> {target_version}.[/red]'
+            )
+            console.print('[yellow]Please downgrade within the same major.minor series.[/yellow]')
+            raise typer.Exit(code=1)
+
         downgrade = typer.confirm(
             'Target version is older than currently installed. '
             'Are you sure you really want to downgrade?\n'
-            'WARNING: Could cause data loss and/or broken cluster.',
+            'WARNING: This operation could cause data loss and/or broken cluster.\n'
+            'NOTE: CMAPI will not be downgraded unless `--allow-cmapi-downgrade` is set.',
             prompt_suffix=' '
         )
         if not downgrade:
@@ -715,9 +797,31 @@ def install_es(
         if not upgrade:
             raise typer.Exit(code=1)
 
+    # Determine whether CMAPI should be upgraded/installed
+    should_upgrade_cmapi = True
+    if skip_cmapi:
+        should_upgrade_cmapi = False
+        console.print('[yellow]CMAPI upgrade/install will be skipped (--skip-cmapi).[/yellow]')
+    elif is_downgrade and not allow_cmapi_downgrade:
+        should_upgrade_cmapi = False
+        console.print(
+            '[yellow]CMAPI downgrade will be skipped (--allow-cmapi-downgrade not set). '
+            'Current CMAPI version will be preserved.[/yellow]'
+        )
+
     if not active_nodes:
-        post_print('No active nodes found, using localhost only.', 'yellow')
+        post_print('No active nodes found, used localhost.', 'yellow')
         active_nodes.append('localhost')
+
+    logger.info(
+        'Starting install_es: %s -> %s (%s) on %d node(s): %s | '
+        'cmapi_upgrade=%s, ignore_mismatch=%s, skip_cmapi=%s, '
+        'allow_cmapi_downgrade=%s',
+        mdb_curr_ver, target_version,
+        'downgrade' if is_downgrade else 'upgrade',
+        len(active_nodes), ', '.join(active_nodes),
+        should_upgrade_cmapi, ignore_mismatch, skip_cmapi, allow_cmapi_downgrade,
+    )
 
     with Progress(
         SpinnerColumn(),
@@ -727,23 +831,71 @@ def install_es(
         console=console,
     ) as progress:
         step1_stop_cluster = progress.add_task('Stopping MCS cluster...', total=None)
+        logger.info('Stopping MCS cluster...')
         with TransactionManager(
-            timeout=timedelta(days=1).total_seconds(), handle_signals=True
+            timeout=INSTALL_ES_LONG_TRANSACTION_TIMEOUT, handle_signals=True
         ):
-            cluster_stop_resp = cluster_api_client.shutdown_cluster(
-                {'in_transaction': True}
-            )
+            cluster_api_client.shutdown_cluster({'in_transaction': True})
+        logger.info('MCS cluster stopped.')
         progress.update(
             step1_stop_cluster, description='[green]MCS Cluster stopped ✓', total=100,
             completed=True
         )
         progress.stop_task(step1_stop_cluster)
 
-        step2_stop_mariadb = progress.add_task('Stopping MariaDB server...', total=None)
-        # TODO: put MaxScale into maintainance mode
-        mariadb_stop_resp = cluster_api_client.stop_mariadb(
-            {'in_transaction': True}
+        # Start upgrade agents on all nodes after MCS is stopped (port 8619 is free).
+        # The agent provides a universal command execution API for post-upgrade fixes.
+        # We use the CMAPI endpoint to start agents (no SSH needed), but we'll use
+        # the agent's own /shutdown endpoint to stop them (works even after CMAPI downgrade).
+        api_key = get_current_key(get_config_parser())
+        step1_5_start_agents = progress.add_task(
+            'Starting upgrade agents on all nodes...', total=None
         )
+
+        # Step 1: Request CMAPI to start agents on all nodes
+        try:
+            start_response = cluster_api_client.start_upgrade_agent(
+                {'autoshutdown_timeout': 3600}
+            )
+            # Check which nodes reported success
+            start_success = {
+                node: resp.get('status') == 'started'
+                for node, resp in start_response.items()
+                if node != 'timestamp'
+            }
+        except requests.RequestException as e:
+            logger.error(f'Failed to start upgrade agents via CMAPI: {e}')
+            start_success = {}
+
+        # Step 2: Wait for agents to actually be ready (respond to health checks)
+        if start_success:
+            agent_results = wait_for_upgrade_agents_ready(
+                list(start_success.keys()), api_key, progress=progress, task_id=step1_5_start_agents
+            )
+        else:
+            agent_results = {}
+
+        agents_started = all(agent_results.values()) if agent_results else False
+        if agents_started:
+            progress.update(
+                step1_5_start_agents,
+                description='[green]Upgrade agents started ✓',
+                total=100, completed=True
+            )
+        else:
+            failed_nodes = [n for n, ok in agent_results.items() if not ok]
+            progress.update(
+                step1_5_start_agents,
+                description=f'[yellow]Upgrade agents: some nodes failed ({failed_nodes}) ⚠',
+                total=100, completed=True
+            )
+        progress.stop_task(step1_5_start_agents)
+
+        step2_stop_mariadb = progress.add_task('Stopping MariaDB server...', total=None)
+        logger.info('Stopping MariaDB server on all nodes...')
+        # TODO: put MaxScale into maintainance mode
+        cluster_api_client.stop_mariadb({'in_transaction': True})
+        logger.info('MariaDB server stopped on all nodes.')
         progress.update(
             step2_stop_mariadb, description='[green]MariaDB server stopped ✓', total=100,
             completed=True
@@ -751,14 +903,34 @@ def install_es(
         progress.stop_task(step2_stop_mariadb)
 
         step3_install_es_repo = progress.add_task(
-            'Installing MariaDB ES repository...', total=None
+            'Installing MariaDB ES repository on each node...', total=None
         )
-        inst_repo_response = cluster_api_client.install_repo(
-            token=token, mariadb_version=target_version
+        _, repo_errors = run_node_step_on_cluster(
+            active_nodes,
+            method_name='install_repo',
+            action_label='Installing ES repository',
+            progress=progress,
+            task_id=step3_install_es_repo,
+            token=token,
+            mariadb_version=target_version,
         )
+        if repo_errors:
+            failed_node = next(iter(repo_errors))
+            progress.update(
+                step3_install_es_repo,
+                description=f'[red]Repository installation failed on {failed_node} ✗',
+                total=100, completed=True
+            )
+            progress.stop_task(step3_install_es_repo)
+            progress.stop()
+            console.print(f'[red]ERROR:[/red] Repository installation failed on {failed_node}.')
+            console.print(f'[red]{repo_errors[failed_node]}[/red]')
+            console.print('[yellow]Nothing was upgraded yet. Fix the issue and retry.[/yellow]')
+            raise typer.Exit(code=1)
         progress.update(
-            step3_install_es_repo, description='[green]Repository installed ✓', total=100,
-            completed=True
+            step3_install_es_repo,
+            description=f'[green]Repository installed on {len(active_nodes)} node(s) ✓',
+            total=100, completed=True
         )
         progress.stop_task(step3_install_es_repo)
 
@@ -773,6 +945,40 @@ def install_es(
             mdb_target_ver = available_versions_resp['server_version']
             mcs_target_ver = available_versions_resp['columnstore_version']
             cmapi_target_ver = available_versions_resp['cmapi_version']
+
+            # This catches cases where Columnstore package isn't available for the target OS
+            # but the package manager returns the currently installed version. Currently known
+            # issue with apt on debian12 removed package version shows in `apt show` and in `apt
+            # policy` if no other candidates found)
+            requested_changes = {
+                'MariaDB server': (mdb_curr_ver, mdb_target_ver),
+                'Columnstore': (mcs_curr_ver, mcs_target_ver),
+            }
+            if should_upgrade_cmapi:
+                requested_changes['CMAPI'] = (cmapi_curr_ver, cmapi_target_ver)
+
+            unchanged = [
+                name for name, (cur, tgt) in requested_changes.items()
+                if ComparableVersion(cur) == ComparableVersion(tgt)
+            ]
+            if unchanged and len(unchanged) != len(requested_changes):
+                progress.update(
+                    step3_5_get_available_versions,
+                    description='[red]Required packages not found in repository ✗',
+                    total=100,
+                    completed=True,
+                )
+                progress.stop_task(step3_5_get_available_versions)
+                progress.stop()
+                console.print('[red]ERROR:[/red] Repository does not provide required packages:')
+                console.print(f"[red]- {',\n-'.join(unchanged)}[/red]")
+                console.print(
+                    (
+                        '[yellow]Nothing was installed yet. Please choose a different ES version. '
+                        'Probably this version does not exist for your OS.[/yellow]'
+                    )
+                )
+                raise typer.Exit(code=1)
             progress.update(
                 step3_5_get_available_versions,
                 description=(
@@ -786,9 +992,35 @@ def install_es(
         step4_preupgrade_backup = progress.add_task(
             'Starting pre-upgrade backup DBRM and configs on each node...', total=None
         )
-        backup_response = cluster_api_client.preupgrade_backup()
+        # Iterate node by node so the progress bar shows exactly which node is
+        # being backed up instead of blocking until the whole cluster is done.
+        _, backup_errors = run_node_step_on_cluster(
+            active_nodes,
+            method_name='preupgrade_backup',
+            action_label='Backing up DBRM and configs',
+            progress=progress,
+            task_id=step4_preupgrade_backup,
+        )
+        if backup_errors:
+            failed_node = next(iter(backup_errors))
+            progress.update(
+                step4_preupgrade_backup,
+                description=f'[red]Pre-upgrade backup failed on {failed_node} ✗',
+                total=100, completed=True
+            )
+            progress.stop_task(step4_preupgrade_backup)
+            progress.stop()
+            console.print(
+                f'[red]ERROR:[/red] Pre-upgrade backup failed on {failed_node}.'
+            )
+            console.print(f'[red]{backup_errors[failed_node]}[/red]')
+            console.print(
+                '[yellow]Nothing was upgraded yet. Fix the issue and retry.[/yellow]'
+            )
+            raise typer.Exit(code=1)
         progress.update(
-            step4_preupgrade_backup, description='[green]PreUpgrade Backup completed ✓',
+            step4_preupgrade_backup,
+            description=f'[green]PreUpgrade Backup completed on {len(active_nodes)} node(s) ✓',
             total=100, completed=True
         )
         progress.stop_task(step4_preupgrade_backup)
@@ -796,9 +1028,35 @@ def install_es(
         step5_upgrade_mdb_mcs = progress.add_task(
             'Upgrading MariaDB and Columnstore on each node...', total=None
         )
-        mdb_mcs_upgrade_response = cluster_api_client.upgrade_mdb_mcs(
-            mariadb_version=mdb_target_ver, columnstore_version=mcs_target_ver
+        # Iterate node by node so long-running package upgrades report which
+        # node is currently being upgraded (a single node can take minutes).
+        _, upgrade_errors = run_node_step_on_cluster(
+            active_nodes,
+            method_name='upgrade_mdb_mcs',
+            action_label='Upgrading MariaDB and Columnstore',
+            progress=progress,
+            task_id=step5_upgrade_mdb_mcs,
+            mariadb_version=mdb_target_ver,
+            columnstore_version=mcs_target_ver,
         )
+        if upgrade_errors:
+            failed_node = next(iter(upgrade_errors))
+            progress.update(
+                step5_upgrade_mdb_mcs,
+                description=f'[red]Upgrade failed on {failed_node} ✗',
+                total=100, completed=True
+            )
+            progress.stop_task(step5_upgrade_mdb_mcs)
+            progress.stop()
+            console.print(
+                f'[red]ERROR:[/red] MariaDB/Columnstore upgrade failed on {failed_node}.'
+            )
+            console.print(f'[red]{upgrade_errors[failed_node]}[/red]')
+            console.print(
+                '[yellow]The cluster may be in a partially upgraded state. '
+                'Check the upgrade log for details.[/yellow]'
+            )
+            raise typer.Exit(code=1)
         progress.update(
             step5_upgrade_mdb_mcs,
             description=f'[green]Upgraded to MariaDB {mdb_target_ver} and Columnstore {mcs_target_ver} ✓',
@@ -806,168 +1064,302 @@ def install_es(
         )
         progress.stop_task(step5_upgrade_mdb_mcs)
 
-        step6_install_cmapi = progress.add_task('Upgrading CMAPI on each node...', total=None)
-        try:
-            cmapi_upgrade_response = cluster_api_client.upgrade_cmapi(version=cmapi_target_ver)
-            # cmapi_updater service has 5 s timeout to give CMAPI time to handle response,
-            # we need to wait when API become unreachable after CMAPI stop.
-            time.sleep(6)
-        except requests.exceptions.ConnectionError:
-            # during upgrade the connection drop is expected
-            pass
-
-        # Prepare per-node readiness tracking
-        progress.update(
-            step6_install_cmapi, description='Waiting CMAPI to be ready on each node...',
-            completed=None
-        )
-        start_time = datetime.now()
-        timeout_seconds = 300
-        # status per node: {'status': 'PENDING'|'READY'|'ERROR'|'TIMEOUT', 'details': str}
-        node_states = {
-            node: {'status': 'PENDING', 'details': ''} for node in active_nodes
-        }
-
-        # Build a dedicated client per node (localhost already covered)
-        per_node_clients: dict[str, AppControllerClient] = {}
-        for node in active_nodes:
-            if node in ('localhost', '127.0.0.1'):
-                per_node_clients[node] = AppControllerClient()
-            else:
-                per_node_clients[node] = AppControllerClient(
-                    base_url=f'https://{node}:{CMAPI_PORT}'
-                )
-
-        ready_count_prev = -1
-        while (datetime.now() - start_time) < timedelta(seconds=timeout_seconds):
-            ready_count = 0
-            for node, client_obj in per_node_clients.items():
-                # Skip nodes that already finalized (READY or ERROR)
-                if node_states[node]['status'] in ('READY', 'ERROR'):
-                    if node_states[node]['status'] == 'READY':
-                        ready_count += 1
+        # Fix columnstore.cnf on each node: the old cnf was renamed to .bak
+        # by postrm during package removal, and a fresh cnf was installed with
+        # the new package.  The agent adds loose- prefix to bare columnstore_*
+        # variables (prevents MariaDB startup errors) and merges back any user
+        # customizations from the .bak file.
+        if agents_started:
+            step5_5_fix_cnf = progress.add_task(
+                'Fixing columnstore.cnf on each node...', total=None
+            )
+            cnf_fix_results = call_upgrade_agents_on_all_nodes(
+                nodes=active_nodes,
+                api_key=api_key,
+                method_name='fix_columnstore_cnf',
+                progress=progress,
+                task_id=step5_5_fix_cnf,
+            )
+            cnf_fix_failed = []
+            cnf_fix_changed = []
+            for node, res in cnf_fix_results.items():
+                if not isinstance(res, dict):
+                    cnf_fix_failed.append(node)
                     continue
-                try:
-                    node_response = client_obj.get_ready()
-                    if node_response.get('started') is True:
-                        node_states[node]['status'] = 'READY'
-                        node_states[node]['details'] = 'Service started'
-                        ready_count += 1
-                except requests.exceptions.HTTPError as err:
-                    # 503 means not ready yet, anything else mark as ERROR
-                    if err.response.status_code == 503:
-                        node_states[node]['details'] = 'Starting...'
-                    else:
-                        node_states[node]['status'] = 'ERROR'
-                        node_states[node]['details'] = f'HTTP {err.response.status_code}'
-                except requests.exceptions.ConnectionError:
-                    # still restarting
-                    node_states[node]['details'] = 'Connection refused'
-                except FileNotFoundError as fnf_err:  # pragma: no cover - defensive
-                    # Transient race: config file not yet created; do not fail immediately
-                    missing_path = str(fnf_err).split(":")[-1].strip()
-                    node_states[node]['details'] = f'Config pending ({missing_path})'
-                except Exception as err:  # pragma: no cover - defensive
-                    node_states[node]['status'] = 'ERROR'
-                    node_states[node]['details'] = f'Unexpected: {err}'
+                if res.get('error') or not res.get('success'):
+                    cnf_fix_failed.append(node)
+                    logger.warning(
+                        'columnstore.cnf fix failed on %s: %s',
+                        node, res.get('error_message', ''),
+                    )
+                elif res.get('loose_prefixed') or res.get('merged_from_backup'):
+                    cnf_fix_changed.append(node)
 
-            # Update progress description only when count changes to reduce flicker
-            if ready_count != ready_count_prev:
+            if cnf_fix_failed:
+                progress.update(
+                    step5_5_fix_cnf,
+                    description=f'[yellow]columnstore.cnf fix failed on: {cnf_fix_failed} ⚠',
+                    total=100, completed=True
+                )
+            elif cnf_fix_changed:
+                progress.update(
+                    step5_5_fix_cnf,
+                    description='[green]columnstore.cnf fixed and merged ✓',
+                    total=100, completed=True
+                )
+            else:
+                progress.update(
+                    step5_5_fix_cnf,
+                    description='[green]columnstore.cnf OK ✓',
+                    total=100, completed=True
+                )
+            progress.stop_task(step5_5_fix_cnf)
+
+        # For downgrades: start MariaDB BEFORE upgrading CMAPI, because older CMAPI
+        # versions lack the endpoint to control MariaDB service. Starting MariaDB
+        # doesn't affect a stopped Columnstore cluster or CMAPI.
+        if is_downgrade and should_upgrade_cmapi:
+            step5_5_start_mariadb = progress.add_task(
+                'Starting MariaDB server before CMAPI downgrade...', total=None
+            )
+            logger.info('Starting MariaDB server on all nodes (pre-CMAPI downgrade)...')
+            cluster_api_client.start_mariadb({'in_transaction': True})
+            logger.info('MariaDB server started on all nodes (pre-CMAPI downgrade).')
+            progress.update(
+                step5_5_start_mariadb,
+                description='[green]MariaDB server started (pre-CMAPI downgrade) ✓',
+                total=100, completed=True
+            )
+            progress.stop_task(step5_5_start_mariadb)
+
+        if should_upgrade_cmapi:
+            step6_install_cmapi = progress.add_task('Upgrading CMAPI on each node...', total=None)
+            logger.info('Upgrading CMAPI to %s on all nodes...', cmapi_target_ver)
+            try:
+                cluster_api_client.upgrade_cmapi(version=cmapi_target_ver)
+                # cmapi_updater service has 5 s timeout to give CMAPI time to handle response,
+                # we need to wait when API become unreachable after CMAPI stop.
+                time.sleep(INSTALL_ES_CMAPI_UPGRADE_SLEEP)
+            except requests.exceptions.ConnectionError:
+                # during upgrade the connection drop is expected
+                pass
+
+            # Wait for CMAPI to be ready on all nodes
+            progress.update(
+                step6_install_cmapi, description='Waiting CMAPI to be ready on each node...',
+                completed=None
+            )
+            node_states, failures = wait_for_cmapi_ready(active_nodes, progress, step6_install_cmapi)
+
+            # Build and defer the status table
+            status_table = build_node_status_table(node_states)
+            post_output.append(status_table)
+
+            if failures:
                 progress.update(
                     step6_install_cmapi,
-                    description=(
-                        f'Waiting CMAPI to be ready on each node... '
-                        f'({ready_count}/{len(active_nodes)} ready)'
-                    ),
-                    completed=None
+                    description='[red]CMAPI did not start successfully on all nodes ✗',
+                    total=100,
+                    completed=True
                 )
-                ready_count_prev = ready_count
-
-            if ready_count == len(active_nodes):
-                break
-            time.sleep(1)
-
-        # Mark TIMEOUT for nodes still pending
-        for node, state in node_states.items():
-            if state['status'] == 'PENDING':
-                state['status'] = 'TIMEOUT'
-                state['details'] = f'Not ready after {timeout_seconds}s'
-
-        # Display per-node table after progress ends
-        status_table = Table('Node', 'Status', 'Details')
-        failures = False
-        for node, state in sorted(node_states.items()):
-            status = state['status']
-            details = state['details']
-            color_map = {
-                'READY': 'green',
-                'PENDING': 'yellow',
-                'TIMEOUT': 'red',
-                'ERROR': 'red',
-            }
-            style = color_map.get(status, 'white')
-            status_table.add_row(node, f'[{style}]{status}[/{style}]', details)
-            if status in ('TIMEOUT', 'ERROR'):
-                failures = True
-        # Defer table rendering
-        post_output.append(status_table)
-
-        if failures:
-            progress.update(
-                step6_install_cmapi,
-                description='[red]CMAPI did not start successfully on all nodes ✗',
-                total=100,
-                completed=True
-            )
-            progress.stop_task(step6_install_cmapi)
-            exit_code = 1
-            post_print('CMAPI did not start successfully on all nodes.', 'red')
+                progress.stop_task(step6_install_cmapi)
+                exit_code = 1
+                post_print('CMAPI did not start successfully on all nodes.', 'red')
+            else:
+                progress.update(
+                    step6_install_cmapi,
+                    description='[green]CMAPI is ready on all nodes ✓',
+                    total=100,
+                    completed=True
+                )
+                progress.stop_task(step6_install_cmapi)
         else:
-            progress.update(
-                step6_install_cmapi,
-                description='[green]CMAPI is ready on all nodes ✓',
-                total=100,
-                completed=True
-            )
-            progress.stop_task(step6_install_cmapi)
+            # CMAPI upgrade skipped — restart CMAPI via upgrade agents so it
+            # picks up the changed MDB/MCS packages underneath.
+            failures = []
+            if agents_started:
+                step6a_restart_cmapi = progress.add_task(
+                    'Restarting CMAPI on each node (upgrade skipped)...', total=None
+                )
+                restart_results = call_upgrade_agents_on_all_nodes(
+                    nodes=active_nodes,
+                    api_key=api_key,
+                    method_name='restart_cmapi',
+                    timeout=120,
+                    progress=progress,
+                    task_id=step6a_restart_cmapi,
+                )
+                restart_failed_nodes = [
+                    node for node, res in restart_results.items()
+                    if not isinstance(res, dict) or not res.get('success')
+                ]
+                if restart_failed_nodes:
+                    progress.update(
+                        step6a_restart_cmapi,
+                        description=(
+                            f'[yellow]CMAPI restart failed on some nodes: {restart_failed_nodes} ⚠'
+                        ),
+                        total=100, completed=True,
+                    )
+                    for node in restart_failed_nodes:
+                        res = restart_results.get(node, {})
+                        err_msg = res.get('error_message') or res.get('error', '')
+                        logger.warning('CMAPI restart failed on %s: %s', node, err_msg)
+                else:
+                    progress.update(
+                        step6a_restart_cmapi,
+                        description='[green]CMAPI restarted on all nodes ✓',
+                        total=100, completed=True,
+                    )
+                progress.stop_task(step6a_restart_cmapi)
+
+                # Wait for CMAPI to be ready after restart
+                step6b_wait_cmapi = progress.add_task(
+                    'Waiting for CMAPI to be ready after restart...', total=None
+                )
+                time.sleep(INSTALL_ES_CMAPI_UPGRADE_SLEEP)
+                node_states, failures = wait_for_cmapi_ready(
+                    active_nodes, progress, step6b_wait_cmapi
+                )
+                status_table = build_node_status_table(node_states)
+                post_output.append(status_table)
+
+                if failures:
+                    progress.update(
+                        step6b_wait_cmapi,
+                        description='[red]CMAPI did not start successfully on all nodes ✗',
+                        total=100, completed=True,
+                    )
+                    exit_code = 1
+                    post_print('CMAPI did not start successfully on all nodes after restart.', 'red')
+                else:
+                    progress.update(
+                        step6b_wait_cmapi,
+                        description='[green]CMAPI is ready on all nodes ✓',
+                        total=100, completed=True,
+                    )
+                progress.stop_task(step6b_wait_cmapi)
+            else:
+                post_print(
+                    'CMAPI upgrade skipped and no upgrade agents available to restart CMAPI.',
+                    'yellow',
+                )
 
         if failures:
             # skip any automatic restarts on failure
             pass
-        elif is_downgrade:
+        elif is_downgrade and should_upgrade_cmapi:
+            # MariaDB was already started before CMAPI downgrade in step 5.5
             note_panel = Table('Action', 'Status')
-            note_panel.add_row('Automatic restart (MariaDB, Cluster, Health)', '[yellow]SKIPPED (downgrade)')
+            note_panel.add_row('MariaDB server', '[green]STARTED (before CMAPI downgrade)')
             post_output.append(note_panel)
-            post_print(
-                'Downgrade detected: automatic service restarts were skipped. '
-                'Please manually start MariaDB and the ColumnStore cluster, and verify health.',
-                'yellow'
-            )
-            post_print('Suggested manual sequence:', 'yellow')
-            post_print('  1) systemctl start mariadb', 'yellow')
-            post_print('  2) Use mcs-cluster tool to start cluster if needed', 'yellow')
-            exit_code = 0
         else:
             step7_start_mariadb = progress.add_task('Starting MariaDB server...', total=None)
+            logger.info('Starting MariaDB server on all nodes...')
             # TODO: put MaxScale from maintainance into working mode
-            mariadb_start_resp = cluster_api_client.start_mariadb({'in_transaction': True})
+            cluster_api_client.start_mariadb({'in_transaction': True})
+            logger.info('MariaDB server started on all nodes.')
             progress.update(
                 step7_start_mariadb, description='[green]MariaDB server started ✓', completed=True
             )
             progress.stop_task(step7_start_mariadb)
 
-            step8_start_cluster = progress.add_task('Starting MCS cluster...', total=None)
-            cluster_start_resp = cluster_api_client.start_cluster(
-                {'in_transaction': True}
+        # Fix MariaDB CLI config compatibility after downgrade.
+        # Older MariaDB versions may not support some config options
+        # (e.g., 'quick', 'quick-max-column-width') that were added in newer versions.
+        # We use the upgrade agent for this since it's independent of CMAPI version.
+        if agents_started:
+            step7_patch1_fix_mdb_cli_config = progress.add_task(
+                'Checking MariaDB clients config compatibility...', total=None
             )
+            fix_result = call_upgrade_agents_on_all_nodes(
+                nodes=active_nodes,
+                api_key=api_key,
+                method_name='fix_mariadb_cli_config',
+                progress=progress,
+                task_id=step7_patch1_fix_mdb_cli_config,
+            )
+            # Check results: needed_fix, success, removed_options, error_message
+            nodes_fixed = []
+            nodes_failed = []
+            for node, result in fix_result.items():
+                if not isinstance(result, dict):
+                    nodes_failed.append(node)
+                    continue
+                if result.get('error'):
+                    # Request failed
+                    nodes_failed.append(node)
+                elif result.get('needed_fix'):
+                    if result.get('success'):
+                        nodes_fixed.append(node)
+                    else:
+                        nodes_failed.append(node)
+                        logger.warning(
+                            f'Config fix failed on {node}: {result.get("error_message")}'
+                        )
+
+            if nodes_failed:
+                progress.update(
+                    step7_patch1_fix_mdb_cli_config,
+                    description=f'[yellow]MariaDB config fix failed on some nodes: {nodes_failed} ⚠',
+                    total=100, completed=True
+                )
+            elif nodes_fixed:
+                progress.update(
+                    step7_patch1_fix_mdb_cli_config,
+                    description='[green]MariaDB clients config fixed for downgrade ✓',
+                    total=100, completed=True
+                )
+            else:
+                progress.update(
+                    step7_patch1_fix_mdb_cli_config,
+                    description='[green]MariaDB clients config OK ✓',
+                    total=100, completed=True
+                )
+            progress.stop_task(step7_patch1_fix_mdb_cli_config)
+
+        # Stop upgrade agents BEFORE starting MCS cluster to free port 8619.
+        # The agents have served their purpose for post-upgrade fixes.
+        if agents_started:
+            step7_5_stop_agents = progress.add_task(
+                'Stopping upgrade agents...', total=None
+            )
+            stop_results = stop_upgrade_agents_on_cluster(
+                active_nodes, api_key, progress, step7_5_stop_agents
+            )
+            all_stopped = all(stop_results.values())
+            if all_stopped:
+                progress.update(
+                    step7_5_stop_agents,
+                    description='[green]Upgrade agents stopped ✓',
+                    total=100, completed=True
+                )
+            else:
+                failed_nodes = [n for n, ok in stop_results.items() if not ok]
+                progress.update(
+                    step7_5_stop_agents,
+                    description=f'[yellow]Some agents may still be running ({failed_nodes}) ⚠',
+                    total=100, completed=True
+                )
+            progress.stop_task(step7_5_stop_agents)
+
+        # Start the cluster for both upgrades and downgrades (skip only on failure)
+        if not failures:
+            step8_start_cluster = progress.add_task('Starting MCS cluster...', total=None)
+            logger.info('Starting MCS cluster...')
             with TransactionManager(
-                timeout=timedelta(days=1).total_seconds(), handle_signals=True
+                timeout=INSTALL_ES_LONG_TRANSACTION_TIMEOUT, handle_signals=True
             ):
-                cluster_start_resp = cluster_api_client.start_cluster({'in_transaction': True})
+                cluster_api_client.start_cluster({'in_transaction': True})
+            logger.info('MCS cluster started.')
             progress.update(
                 step8_start_cluster, description='[green]MCS Cluster started ✓', completed=True
             )
             progress.stop_task(step8_start_cluster)
+            logger.info(
+                'install_es completed successfully: %s -> %s.',
+                mdb_curr_ver, target_version,
+            )
             post_print('Upgrade completed and services restarted successfully.', 'green')
 
     # Render any deferred output now that the progress bar is complete

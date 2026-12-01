@@ -10,6 +10,7 @@ SCRIPT_LOCATION=$(dirname "$0")
 COLUMNSTORE_SOURCE_PATH=$(realpath "$SCRIPT_LOCATION"/../)
 
 source "$SCRIPT_LOCATION"/utils.sh
+source "$SCRIPT_LOCATION"/cmapi_python_release.sh
 
 optparse.define short=d long=distro desc="distro" variable=OS
 source $(optparse.build)
@@ -54,18 +55,21 @@ install_deps() {
 
   cd "$COLUMNSTORE_SOURCE_PATH"/cmapi
 
-  if is_rocky_version $OS 9; then
+  DISTRO_FAMILY=$(get_distro_family $OS)
+  DISTRO_MAJOR=$(get_distro_major $OS)
+
+  # Rocky 9 ships redhat-lsb-core only in the `devel` repo, which is disabled by default.
+  if [[ "$DISTRO_FAMILY" == "rocky" && "$DISTRO_MAJOR" == "9" ]]; then
     retry_eval 5 "dnf install -q -y libxcrypt-compat yum-utils"
-    retry_eval 5 "dnf config-manager --set-enabled devel && dnf update -q -y" #to make redhat-lsb-core available for rocky 9
+    retry_eval 5 "dnf config-manager --set-enabled devel && dnf update -q -y"
   fi
 
-  #no redhat-lsb-release for rockylinux >=10
-  if is_rocky_version $OS && ! is_rocky_version_ge $OS 10; then
+  # redhat-lsb-core is only available on RHEL-compatible distros < 10.
+  if is_rhel_compatible $OS && ! is_rhel_compatible_ge $OS 10; then
     retry_eval 5 "dnf update -q -y && dnf install -q -y redhat-lsb-core"
   fi
 
-
-  if is_rocky_version_ge $OS 10; then
+  if is_rhel_compatible_ge $OS 10; then
     retry_eval 5 "dnf update -q -y && dnf install -q -y libxcrypt-compat"
   fi
 
@@ -75,17 +79,10 @@ install_deps() {
     retry_eval 5 "apt-get update -qq -o Dpkg::Use-Pty=0 && apt-get install -qq -o Dpkg::Use-Pty=0 wget zstd findutils gcc cmake make dpkg-dev lsb-release"
   fi
 
-  if [ "$(arch)" == "x86_64" ]; then
-    PYTHON_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20260127/cpython-3.13.11+20260127-x86_64_v2-unknown-linux-gnu-pgo+lto-full.tar.zst"
-    PYTHON_SHA="b5d915b716609b9f60e17ab8654cdf0bd810f52f710b743d0fd75bb85db1cbac"
-  elif [[ "$(arch)" == "arm64" || "$(arch)" == "aarch64" ]]; then
-    PYTHON_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20260127/cpython-3.13.11+20260127-aarch64-unknown-linux-gnu-pgo+lto-full.tar.zst"
-    PYTHON_SHA="c0065a0e7afe48bad9471b7f9daafe3331afa900e19051510ef7696926df759e"
-  else
-    echo "Unsupported architecture: $(arch)"
-    exit 1
-  fi
-  PYTHON_FILE=PYTHON_FILE="${PYTHON_URL##*/}"
+  cmapi_python_release_for_arch
+  PYTHON_URL="$PBS_URL"
+  PYTHON_SHA="$PBS_SHA"
+  PYTHON_FILE="${PYTHON_URL##*/}"
 
   rm -rf python pp
   wget -q "$PYTHON_URL" -O "${PYTHON_FILE}" || { echo "Download failed"; exit 1; }

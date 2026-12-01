@@ -22,8 +22,14 @@ COLUMSNTORE_SOURCE_PATH=$(realpath "$SCRIPT_LOCATION"/../)
 
 DEFAULT_MARIA_BUILD_PATH=$(realpath "$MDB_SOURCE_PATH"/../BuildOf_$(basename "$MDB_SOURCE_PATH"))
 
-BUILD_TYPE_OPTIONS=("Debug" "RelWithDebInfo")
-DISTRO_OPTIONS=("ubuntu:22.04" "ubuntu:24.04" "debian:12" "debian:13" "rockylinux:8" "rockylinux:9" "rocky:10")
+BUILD_TYPE_OPTIONS=("Debug" "RelWithDebInfo" "Release")
+DISTRO_OPTIONS=("ubuntu:22.04" "ubuntu:24.04" "debian:12" "debian:13" \
+    "rockylinux:8" "rockylinux:9" "rocky:10" \
+    "rhel:8" "rhel:9" "rhel:10" \
+    "almalinux:8" "almalinux:9" "almalinux:10" \
+    "oraclelinux:8" "oraclelinux:9" "oraclelinux:10" \
+    "fedora:38" "fedora:39" \
+    "amazonlinux:2023")
 
 GCC_VERSION="11"
 MDB_CMAKE_FLAGS=()
@@ -124,7 +130,10 @@ install_deps() {
       libjemalloc-dev liblz-dev liblzo2-dev liblzma-dev liblz4-dev libbz2-dev libbenchmark-dev libdistro-info-perl \
       graphviz devscripts ccache equivs eatmydata curl python3"
 
-    if is_rocky_version $OS 8; then
+    DISTRO_FAMILY=$(get_distro_family $OS)
+    DISTRO_MAJOR=$(get_distro_major $OS)
+
+    if is_rhel_compatible $OS && [[ "$DISTRO_MAJOR" == "8" ]]; then
         command="dnf install -y curl 'dnf-command(config-manager)' && dnf config-manager --set-enabled powertools && \
       dnf install -y libarchive cmake  ${RPM_BUILD_DEPS}"
         if [[ $GCC_TOOLSET = false ]]; then
@@ -133,9 +142,13 @@ install_deps() {
             command="$command && dnf install -y gcc-toolset-${GCC_VERSION} && . /opt/rh/gcc-toolset-${GCC_VERSION}/enable"
         fi
 
-    elif is_rocky_version_ge $OS 9; then
+    elif is_rhel_compatible_ge $OS 9; then
         command="dnf install -y 'dnf-command(config-manager)' && dnf config-manager --set-enabled crb && \
       dnf install -y pcre2-devel gcc gcc-c++ curl-minimal ${RPM_BUILD_DEPS}"
+
+    elif [[ "$DISTRO_FAMILY" == "fedora" || "$DISTRO_FAMILY" == "amazon" ]]; then
+        # Fedora and Amazon Linux ship the equivalent of CRB packages directly; no repo toggle needed.
+        command="dnf install -y pcre2-devel gcc gcc-c++ ${RPM_BUILD_DEPS}"
 
     elif [[ $PKG_FORMAT == "deb" ]]; then
         command="apt-get -y update && apt-get -y install ${DEB_BUILD_DEPS}"
@@ -144,7 +157,7 @@ install_deps() {
         exit 17
     fi
 
-    if is_rocky_version_ge $OS 9; then
+    if is_rhel_compatible_ge $OS 9 || [[ "$DISTRO_FAMILY" == "fedora" || "$DISTRO_FAMILY" == "amazon" ]]; then
         command="${command} && dnf install -y selinux-policy-devel"
     fi
 
@@ -323,10 +336,44 @@ modify_packaging() {
         done
 
         sed -i 's/Depends: galera.*/Depends:/' debian/control
+        sed -i '/galera-enterprise.*/d' debian/control
 
-        for i in galera wsrep ha_sphinx embedded; do
-            sed -i "/$i/d" debian/*.install
+        FILES_TO_REMOVE=(
+            "galera"
+            "wsrep"
+            "ha_sphinx"
+            "embedded"
+            "usr/share/mysql/not_supported/wsrep_info.so"
+            "usr/share/man/man1/wsrep_sst_backup.1"
+            "usr/share/mysql/wsrep.cnf"
+            "usr/share/mysql/wsrep_notify"
+            "usr/bin/galera_new_cluster"
+            "usr/bin/galera_recovery"
+            "usr/bin/mariadb-new-cluster"
+            "usr/share/man/man1/galera_new_cluster.1"
+            "usr/share/man/man1/galera_recovery.1"
+            "usr/share/man/man1/mariadb-new-cluster.1"
+            "usr/share/man/man1/wsrep_sst_common.1"
+            "usr/share/man/man1/wsrep_sst_mariabackup.1"
+            "usr/share/man/man1/wsrep_sst_mysqldump.1"
+            "usr/share/man/man1/wsrep_sst_rsync.1"
+            "usr/share/man/man1/wsrep_sst_rsync_wan.1"
+            "usr/bin/wsrep_sst_common"
+            "usr/bin/wsrep_sst_mariabackup"
+            "usr/bin/wsrep_sst_mysqldump"
+            "usr/bin/wsrep_sst_rsync"
+            "usr/bin/wsrep_sst_rsync_wan"
+            "usr/share/mariadb/not_supported/wsrep_info.so"
+            "usr/share/mariadb/wsrep.cnf"
+            "usr/share/mariadb/wsrep_notify"
+        )
+
+        for file in "${FILES_TO_REMOVE[@]}"; do
+            # Escape slashes for sed and target optional leading / or ./
+            escaped_file=$(echo "$file" | sed 's/\//\\\//g')
+            sed -i "/\(^\|\/\)$escaped_file$/d" debian/*.install
         done
+
     fi
 }
 
@@ -359,6 +406,15 @@ construct_cmake_flags() {
         -DWITH_SYSTEMD=yes
         -DWITH_WSREP=NO
     )
+
+    if [[ "$MCS_BUILD_TYPE" == "Release" ]]; then
+      if [[ "$(arch)" == "x86_64" ]]; then
+        message "Require SSE4.2 for release builds"
+        MDB_CMAKE_FLAGS+=(-DCMAKE_CXX_FLAGS="-msse4.2")
+      else
+        message "aarch64 does not need to modify CMake flags for Release builds"
+      fi
+    fi
 
     if [[ $BUILD_PACKAGES = true ]]; then
         MDB_CMAKE_FLAGS+=(-DCOLUMNSTORE_PACKAGES_BUILD=YES)
@@ -398,6 +454,8 @@ construct_cmake_flags() {
     if [[ $ASAN = true ]]; then
         warn "Building with Address Sanitizer "
         MDB_CMAKE_FLAGS+=(-DWITH_ASAN=ON -DWITH_COLUMNSTORE_ASAN=ON -DWITH_COLUMNSTORE_REPORT_PATH=${REPORT_PATH})
+        message "Setting vm.mmap_rnd_bits=28 for ASAN support"
+        sysctl vm.mmap_rnd_bits=28
     fi
 
     if [[ $TSAN = true ]]; then
@@ -483,6 +541,8 @@ construct_cmake_flags() {
         CODENAME="jammy"
     elif [[ "$OS" == "ubuntu:24.04" ]]; then
         CODENAME="noble"
+    elif [[ "$OS" == "ubuntu:26.04" ]]; then
+        CODENAME="resolute"        
     else
         echo "Unsupported OS: $OS"
         exit 17
@@ -701,7 +761,11 @@ fix_config_files() {
         if grep -q ASAN $MDB_SERVICE_FILE; then
             warn "MDB Server has ASAN options in $MDB_SERVICE_FILE, check it's compatibility"
         else
+            mkdir -p /etc/columnstore
+            cp "$SCRIPT_LOCATION"/lsan.supp /etc/columnstore/lsan.supp
+            chmod 0644 /etc/columnstore/lsan.supp
             echo Environment="'ASAN_OPTIONS=abort_on_error=$SANITIZERS_ABORT_ON_ERROR:disable_coredump=0,print_stats=false,detect_odr_violation=0,check_initialization_order=0,detect_stack_use_after_return=0,atexit=false,log_path=${REPORT_PATH}/asan.mariadb'" >>$MDB_SERVICE_FILE
+            echo Environment="'LSAN_OPTIONS=suppressions=/etc/columnstore/lsan.supp,print_suppressions=0'" >>$MDB_SERVICE_FILE
             message "ASAN options were added to $MDB_SERVICE_FILE"
         fi
     fi

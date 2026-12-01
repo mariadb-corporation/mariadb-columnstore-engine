@@ -50,11 +50,11 @@ endif()
 
 ExternalProject_Add(
     external_thrift
-    URL https://github.com/apache/thrift/archive/refs/tags/v0.22.0.tar.gz
-    URL_HASH SHA256=c4649c5879dd56c88f1e7a1c03e0fbfcc3b2a2872fb81616bffba5aa8a225a37
+    URL https://github.com/apache/thrift/archive/refs/tags/v0.25.0.tar.gz
+    URL_HASH SHA256=f6aa5fadd01320e17c73e0c1f3b22c858bd235fe5214a5dd9cd5c830822c4529
     PREFIX ${INSTALL_LOCATION}
     CMAKE_ARGS -DCMAKE_INSTALL_PREFIX:PATH=${INSTALL_LOCATION}
-               -DBUILD_COMPILER=YES
+               -DBUILD_COMPILER=NO
                -DBUILD_CPP=YES
                -DBUILD_C_GLIB=YES
                -DBUILD_JAVA=NO

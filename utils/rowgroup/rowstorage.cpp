@@ -20,6 +20,7 @@
 #include <boost/filesystem.hpp>
 #include <cstdint>
 #include "branchpred.h"
+#include "messageobj.h"
 #include "rowgroup.h"
 #include <resourcemanager.h>
 #include <fcntl.h>
@@ -88,6 +89,24 @@ size_t findFirstSetBit(const uint64_t mask)
 {
   return __builtin_ffsll(mask);
 }
+
+#define throwIOError(filename, what, errNo) \
+    throwIOError_(__FILE__, __LINE__, (filename), (what), (errNo))
+
+[[noreturn]] void throwIOError_(const char* srcFile, int srcLine,
+                                const std::string& filename, const std::string& what, int errNo)
+{
+  logging::Message::Args args;
+  args.add(srcFile);
+  args.add(srcLine);
+  args.add(filename);
+  args.add(what);
+  args.add(errorString(errNo));
+  throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(
+                            logging::ERR_DISKAGG_FILEIO_ERROR, args),
+                  logging::ERR_DISKAGG_FILEIO_ERROR);
+}
+
 }  // anonymous namespace
 
 namespace rowgroup
@@ -398,9 +417,17 @@ class RMMemManager : public MemManager
   {
     if (amount)
     {
-      if (!fRm->getMemory(amount, fSessLimit, fWait) && fStrict)
+      if (fStrict)
       {
-        return false;
+        if (!fRm->getMemory(amount, fSessLimit, fWait))
+        {
+          return false;
+        }
+      }
+      else
+      {
+        // ignore the return value as the memory limit will be checked later
+        fRm->getMemoryForce(amount, fSessLimit);
       }
       MemManager::acquireImpl(amount);
     }
@@ -714,12 +741,11 @@ class RowGroupStorage
       }
       else
       {
-        auto r = rename(ofname.c_str(), makeRGFilename(rgid).c_str());
+        auto filename = makeRGFilename(rgid);
+        auto r = rename(ofname.c_str(), filename.c_str());
         if (UNLIKELY(r < 0))
         {
-          throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(
-                                       logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errno)),
-                                   logging::ERR_DISKAGG_FILEIO_ERROR);
+          throwIOError(filename, "rename " + ofname, errno);
         }
       }
       rgd.reset();
@@ -938,6 +964,52 @@ class RowGroupStorage
     fRGDatas[rgid].reset();
   }
 
+  /** @brief Finalize only: remember that the RGData holding row `idx` was changed.
+   *
+   * @param idx(in) row index
+   */
+  void markDirty(uint64_t idx)
+  {
+    auto [rgid, rid] = rowIdxToGidRid(idx, fMaxRows);
+    if (rgid >= fDirty.size())
+      fDirty.resize(rgid + 1, false);
+    fDirty[rgid] = true;
+  }
+
+  /** @brief Finalize only: evict the least recently used RGData to free memory.
+   *
+   *  Every RGData has an up-to-date dump file when finalization starts and ordinary
+   *  reloads keep that file, so an unchanged RGData is just released. A changed one
+   *  is saved first.
+   *
+   * @returns true if an RGData was evicted
+   */
+  bool evictForFinalize()
+  {
+    constexpr size_t MIN_INMEMORY = 2;
+    while (fLRU->size() > MIN_INMEMORY)
+    {
+      uint64_t rgid = *fLRU->rbegin();
+      if (!fRGDatas[rgid])
+      {
+        fLRU->remove(rgid);  // stale entry: already released
+        continue;
+      }
+      if (rgid < fDirty.size() && fDirty[rgid])
+      {
+        saveRG(rgid);  // writes the dump file, releases memory, removes the LRU entry
+        fDirty[rgid] = false;
+      }
+      else
+      {
+        fLRU->remove(rgid);
+        dropRGData(rgid);
+      }
+      return true;
+    }
+    return false;
+  }
+
   /** @brief Return a row and an index at the first free position.
    *
    * @param idx(out) index of the row
@@ -1040,7 +1112,7 @@ class RowGroupStorage
 
     fLRU->add(rgid);
 
-    assert(idx % fMaxRows == fRowGroupOut->getRowCount());
+    idbassert(idx % fMaxRows == fRowGroupOut->getRowCount());
     fRowGroupOut->getRow(fRowGroupOut->getRowCount(), &row);
     fRowGroupOut->incRowCount();
   }
@@ -1116,9 +1188,7 @@ class RowGroupStorage
     int fd = open(fname.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (UNLIKELY(fd < 0))
     {
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errno)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "create finalized info", errno);
     }
     uint64_t sz = fRGDatas.size();
     uint64_t finsz = fFinalizedRows.size();
@@ -1130,9 +1200,7 @@ class RowGroupStorage
     {
       close(fd);
       unlink(fname.c_str());
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "write finalized info", errNo);
     }
     close(fd);
   }
@@ -1144,9 +1212,7 @@ class RowGroupStorage
     int fd = open(fname.c_str(), O_RDONLY);
     if (fd < 0)
     {
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errno)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "open finalized info", errno);
     }
     uint64_t sz;
     uint64_t finsz;
@@ -1156,9 +1222,7 @@ class RowGroupStorage
     {
       close(fd);
       unlink(fname.c_str());
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "read finalized info", errNo);
     }
     fRGDatas.resize(sz);
     fFinalizedRows.resize(finsz);
@@ -1166,9 +1230,7 @@ class RowGroupStorage
     {
       close(fd);
       unlink(fname.c_str());
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "read finalized info", errNo);
     }
     close(fd);
   }
@@ -1187,7 +1249,9 @@ class RowGroupStorage
       {
         auto fname = makeRGFilename(i);
         if (access(fname.c_str(), F_OK) != 0)
-          ::abort();
+        {
+          throwIOError(fname, "check", errno);
+        }
       }
     }
     if (dumpFin)
@@ -1362,9 +1426,7 @@ class RowGroupStorage
     if ((errNo = fDumper->read(fname, data)) != 0)
     {
       unlink(fname.c_str());
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "read", errNo);
     }
 
     messageqcpp::ByteStream bs(reinterpret_cast<uint8_t*>(data.data()), data.size());
@@ -1413,12 +1475,11 @@ class RowGroupStorage
     fRowGroupOut->setData(rgdata);
     rgdata->serialize(bs, fRowGroupOut->getDataSize());
 
+    auto fname = makeRGFilename(rgid);
     int errNo;
-    if ((errNo = fDumper->write(makeRGFilename(rgid), (char*)bs.buf(), bs.length())) != 0)
+    if ((errNo = fDumper->write(fname, (char*)bs.buf(), bs.length())) != 0)
     {
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "write", errNo);
     }
   }
 
@@ -1463,6 +1524,7 @@ class RowGroupStorage
   std::unique_ptr<MemManager> fMM;
   std::unique_ptr<LRUIface> fLRU;
   RGDataStorage fRGDatas;
+  std::vector<bool> fDirty;  // used for finalize to check if the RGData changed since it was saved
   const void* fUniqId;
 
   uint64_t fCurRgid{0};
@@ -1603,11 +1665,10 @@ class RowPosHashStorage
   {
     int errNo;
     size_t sz = fPosHashes.size() * sizeof(decltype(fPosHashes)::value_type);
-    if ((errNo = fDumper->write(makeDumpName(), (char*)fPosHashes.data(), sz)) != 0)
+    auto fname = makeDumpName();
+    if ((errNo = fDumper->write(fname, (char*)fPosHashes.data(), sz)) != 0)
     {
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "write dump", errNo);
     }
   }
 
@@ -1637,11 +1698,10 @@ class RowPosHashStorage
   {
     int errNo;
     std::vector<char> data;
-    if ((errNo = fDumper->read(makeDumpName(), data)) != 0)
+    auto fname = makeDumpName();
+    if ((errNo = fDumper->read(fname, data)) != 0)
     {
-      throw logging::IDBExcept(
-          logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-          logging::ERR_DISKAGG_FILEIO_ERROR);
+      throwIOError(fname, "read dump", errNo);
     }
 
     fPosHashes.resize(data.size() / sizeof(decltype(fPosHashes)::value_type));
@@ -1888,6 +1948,21 @@ void RowAggStorage::dump()
     // safety guard so aggregation couldn't eat all available memory
     throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_TOO_BIG),
                              logging::ERR_DISKAGG_TOO_BIG);
+  }
+}
+
+// Evicts current-generation RGDatas (values first, then keys) until free memory is back to target;
+// stops early if neither storage has anything left to evict.
+void RowAggStorage::keepFinalizeMemoryBounded(int64_t target)
+{
+  while (fMM->getFree() < target)
+  {
+    // Evict value RGDatas first: key RGDatas are probed on every lookup
+    if (fStorage->evictForFinalize())
+      continue;
+    if (fExtKeys && fKeysStorage->evictForFinalize())
+      continue;
+    break;  // no eligible RGData to evict in either storage
   }
 }
 
@@ -2231,21 +2306,18 @@ void RowAggStorage::dumpInternalData() const
   bs << fCurData->fInfoInc;
   bs << fCurData->fInfoHashShift;
   bs.append(fCurData->fInfo.get(), calcBytes(calcSizeWithBuffer(fCurData->fMask + 1, fCurData->fMaxSize)));
-  int fd = open(makeDumpFilename().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  auto fname = makeDumpFilename();
+  int fd = open(fname.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0)
   {
-    throw logging::IDBExcept(
-        logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errno)),
-        logging::ERR_DISKAGG_FILEIO_ERROR);
+    throwIOError(fname, "create internal dump", errno);
   }
 
   int errNo;
   if ((errNo = writeData(fd, (const char*)bs.buf(), bs.length())) != 0)
   {
     close(fd);
-    throw logging::IDBExcept(
-        logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-        logging::ERR_DISKAGG_FILEIO_ERROR);
+    throwIOError(fname, "write internal dump", errNo);
   }
   close(fd);
 }
@@ -2296,6 +2368,11 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
     std::unique_ptr<RowGroupStorage> prevRealKeyRowStorage;
     RowGroupStorage* prevKeyRowStorage{nullptr};
 
+    // Keep at least 50 MiB free (same floor as dump()), or 2 RGDatas if a row is very wide
+    const int64_t reserve =
+        std::max<int64_t>(50LL << 20, 2LL * static_cast<int64_t>(fRowGroupOut->getDataSize(fMaxRows)));
+    // If the round starts below reserve, aim for the starting level: don't let finalize add more
+    const int64_t target = std::min(reserve, fMM->getFree());
     for (uint16_t prevGen = 0; prevGen < curGen; ++prevGen)
     {
       prevRowStorage.reset(fStorage->clone(prevGen));
@@ -2316,14 +2393,18 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
       // iterate over rows in prev generation
       for (uint64_t rowidx = 0; prevKeyRowStorage->getRowForFinalization(rowidx, prevRow); ++rowidx)
       {
+        // Free memory before any Row below is pointed at a current-generation RGData
+        keepFinalizeMemoryBounded(target);
         auto [rgid, rid] = rowIdxToGidRid(rowidx, prevKeyRowStorage->getRowsPerRG());
         if (rgid != 0 && rid == 0)
         {
           // start next RGData. At this point we don't need the previous one and can free the data
           // as it has no changes to dump
           prevKeyRowStorage->dropRGData(rgid - 1);
+          // if the Key and Row are separated, then delete the rows as well
+          // otherwise, both point to the same storage so 1 delete suffices
           if (fExtKeys) {
-            prevKeyRowStorage->dropRGData(rgid - 1);
+            prevRowStorage->dropRGData(rgid - 1);
           }
         }
 
@@ -2378,6 +2459,7 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
           fStorage->getRow(curidx, rowOut);
         }
         mergeFunc(tmpRow);
+        fStorage->markDirty(curidx);
         genUpdated = true;
         prevKeyRowStorage->markFinalized(rowidx);
         if (fExtKeys)
@@ -2448,12 +2530,11 @@ void RowAggStorage::loadGeneration(uint16_t gen, size_t& size, size_t& mask, siz
                                    std::unique_ptr<uint8_t[]>& info)
 {
   messageqcpp::ByteStream bs;
-  int fd = open(makeDumpFilename(gen).c_str(), O_RDONLY);
+  auto fname = makeDumpFilename(gen);
+  int fd = open(fname.c_str(), O_RDONLY);
   if (fd < 0)
   {
-    throw logging::IDBExcept(
-        logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errno)),
-        logging::ERR_DISKAGG_FILEIO_ERROR);
+    throwIOError(fname, "open gen", errno);
   }
   struct stat st
   {
@@ -2465,9 +2546,7 @@ void RowAggStorage::loadGeneration(uint16_t gen, size_t& size, size_t& mask, siz
   if ((errNo = readData(fd, (char*)bs.getInputPtr(), st.st_size)) != 0)
   {
     close(fd);
-    throw logging::IDBExcept(
-        logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_DISKAGG_FILEIO_ERROR, errorString(errNo)),
-        logging::ERR_DISKAGG_FILEIO_ERROR);
+    throwIOError(fname, "read gen", errNo);
   }
   close(fd);
   bs.advanceInputPtr(st.st_size);
