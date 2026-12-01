@@ -59,12 +59,10 @@ StringStore::~StringStore()
 
 uint64_t StringStore::storeString(const uint8_t* data, uint32_t len)
 {
-  MemChunk* lastMC = nullptr;
-  uint64_t ret = 0;
-
-  empty = false;  // At least a nullptr is being stored.
-
   if ((len == 8 || len == 9) && *((uint64_t*)data) == *((uint64_t*)joblist::CPNULLSTRMARK.c_str()))
+    return numeric_limits<uint64_t>::max();
+
+  if (!data)
     return numeric_limits<uint64_t>::max();
 
   //@bug6065, make StringStore::storeString() thread safe
@@ -72,6 +70,96 @@ uint64_t StringStore::storeString(const uint8_t* data, uint32_t len)
 
   if (fUseStoreStringMutex)
     lk.lock();
+
+  if (fCBTree.size() < 1) // tree is empty.
+  {
+    uint64_t ofs = storeStringAlloc(data, len);
+    fCBTree.push_back(CBNode(ofs));
+    return ofs;
+  }
+  uint32_t nodeIndex = 0; // root.
+  for( ; nodeIndex < fCBTree.size() && fCBTree[nodeIndex].isInternal(); )
+  {
+    uint32_t pos = fCBTree[nodeIndex].critBitPos;
+    uint16_t val = 0;
+    if (pos < len)
+    {
+      val = data[pos] + 1; // increment if it is the string data.
+    }
+    uint16_t masked = val & fCBTree[nodeIndex].critBitMask;
+    nodeIndex = fCBTree[nodeIndex].leftRight[masked != 0];
+  }
+  uint64_t storedOfs = fCBTree[nodeIndex].storedOfs;
+  uint32_t storedLen = getStringLength(storedOfs);
+  const uint8_t* storedData = getPointer(storedOfs);
+  if (storedLen == len && 0 == memcmp(data, storedData, len))
+  {
+    return storedOfs;
+  }
+  // here we are having not found same string.
+  // nodeIndex is at the node to split.
+  uint64_t ofs = storeStringAlloc(data, len);
+
+  uint32_t pos;
+  uint16_t storedVal = 0, val = 0;
+  for (pos = 0; pos < std::min(storedLen, len); pos++)
+  {
+    val = data[pos] + 1;
+    storedVal = storedData[pos] + 1;
+    if (val != storedVal)
+    {
+      break;
+    }
+  }
+  if (val == storedVal) // one of two strings is complete prefix of another.
+  {
+    val = 0;
+    if (pos < len)
+    {
+      val = data[pos] + 1;
+    }
+    storedVal = 0;
+    if (pos < storedLen)
+    {
+      storedVal = storedData[pos] + 1;
+    }
+  }
+
+  idbassert(val != storedVal);
+
+  // here we have difference, let's compute mask.
+  uint16_t diffBits = val ^ storedVal;
+  uint16_t mask = 1;
+  for( ; (mask & diffBits) == 0; mask <<= 1) { }
+
+  idbassert(fCBTree.size() < std::numeric_limits<uint32_t>::max() - 2); // 2^31-1 different strings.
+
+  uint32_t oldIndex = fCBTree.size();
+  fCBTree.push_back(CBNode(storedOfs));
+
+  uint32_t newIndex = fCBTree.size();
+  fCBTree.push_back(CBNode(ofs));
+
+  uint32_t left = (mask & storedVal) ? newIndex : oldIndex;
+  uint32_t right = (mask & storedVal) ? oldIndex : newIndex;
+
+  fCBTree[nodeIndex] = CBNode(left, right, pos, mask);
+
+  return ofs;
+}
+
+uint64_t StringStore::storeStringAlloc(const uint8_t* data, uint32_t len)
+{
+  MemChunk* lastMC = nullptr;
+  uint64_t ret = 0;
+
+  empty = false;  // At least a nullptr is being stored.
+  // Sometimes the caller actually wants "" to be returned.......   argggghhhh......
+  // if (len == 0)
+  //	return numeric_limits<uint32_t>::max();
+
+  if (!data)
+    return numeric_limits<uint64_t>::max();
 
   if (mem.size() > 0)
     lastMC = (MemChunk*)mem.back().get();
@@ -133,6 +221,7 @@ uint64_t StringStore::storeString(const uint8_t* data, uint32_t len)
   }
 
   return ret;
+
 }
 
 void StringStore::serialize(ByteStream& bs) const
@@ -156,6 +245,7 @@ void StringStore::serialize(ByteStream& bs) const
 
 void StringStore::deserialize(ByteStream& bs)
 {
+  clear();
   uint64_t i;
   uint64_t count;
   uint64_t size;
@@ -199,6 +289,10 @@ void StringStore::clear()
   vector<StringStoreBufSPType> emptyv2;
   mem.swap(emptyv);
   longStrings.swap(emptyv2);
+
+  vector<CBNode> emptyTree;
+  swap(fCBTree, emptyTree);
+
   empty = true;
 }
 
