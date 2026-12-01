@@ -188,7 +188,46 @@ class StringStore
   bool empty = true;
   bool fUseStoreStringMutex = false;  //@bug6065, make StringStore::storeString() thread safe
   boost::mutex fMutex;
-  std::optional<allocators::CountingAllocator<StringStoreBufType>> alloc {};
+  std::optional<allocators::CountingAllocator<StringStoreBufType>> alloc{};
+
+  uint64_t storeStringAlloc(const uint8_t* data, uint32_t length);
+
+  // crit-bit tree, mapped into a vector.
+  // We store arbitrary data with explicit length.
+  // Crit-bit trees, originally, used to store zero-terminated strings, extended to the right by zeroes.
+  // But, we can have zeroes inside data and strings "a" (length 1) and "a\x0" (length 2) are different.
+  // The original crit-bit tree algorithm fails to compute critbit for these two string above.
+  // To overcome that, we add 1 for bytes fetched inside data and we do not add 1 for zero extension bytes.
+  // This way strings above read as "b" and "b\x1" and crit bit will be at position 1, mask 1.
+  // This alteration also means we need 9 bits to store mask - we can read 0x100=0xff+1 from one string
+  // and 0x0 from another, the crit-bit mask will be 0x100.
+  struct CBNode
+  {
+    union
+    {
+      uint64_t storedOfs;    // offset at leaf, obtained through storeStringAlloc.
+      uint32_t leftRight[2]; // left is for critbit 0.
+    };
+    uint32_t critBitPos;     // position of critbit byte.
+    uint16_t critBitMask;    // mask of crit-bit, zero means leaf.
+    // Two leaf constructors.
+    CBNode() : storedOfs(std::numeric_limits<uint64_t>::max()), critBitMask(0) { }
+    CBNode(uint64_t ofs) : storedOfs(ofs), critBitMask(0) { }
+    // internal node constructor.
+    CBNode(uint32_t left, uint32_t right, uint32_t pos, uint16_t mask)
+    {
+      idbassert(mask);
+      leftRight[0] = left;
+      leftRight[1] = right;
+      critBitPos = pos;
+      critBitMask = mask;
+    }
+    bool isInternal() const
+    {
+      return critBitMask != 0;
+    }
+  };
+  std::vector<CBNode> fCBTree;
 };
 
 // Where we store user data for UDA(n)F
@@ -2127,6 +2166,8 @@ inline uint64_t StringStore::getSize() const
     mc = (MemChunk*)longStrings[i].get();
     ret += mc->capacity;
   }
+
+  ret += fCBTree.capacity() * sizeof(CBNode);
 
   return ret;
 }
