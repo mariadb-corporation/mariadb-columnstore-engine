@@ -1599,6 +1599,7 @@ class RowGroupStorage
   std::optional<allocators::CountingAllocator<RGDataBufType>> fAllocator{};
   RGDataSizeType fMaxRGDataSize{0};
   DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
+  std::optional<allocators::CountingAllocator<RGDataBufType>> fAllocator{};
 };
 
 /** @brief Internal data for the hashmap */
