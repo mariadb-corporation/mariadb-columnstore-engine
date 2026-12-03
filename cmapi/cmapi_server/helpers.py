@@ -922,6 +922,60 @@ def validate_cej_credentials(config: str = DEFAULT_MCS_CONF_PATH) -> None:
         ) from exc
 
 
+def run_cej_query(
+    query: str,
+    config: str = DEFAULT_MCS_CONF_PATH,
+    connect_timeout: int = 10,
+) -> Tuple[bool, str]:
+    """Run SQL query on local MariaDB using CrossEngineSupport credentials.
+
+    :param query: SQL query to execute
+    :param config: Columnstore.xml path, defaults to DEFAULT_MCS_CONF_PATH
+    :param connect_timeout: client connect timeout in seconds
+    :return: (success, stdout+stderr output)
+    :raises CEJError: if credentials are missing or can't be decrypted
+    """
+    nc = NodeConfig()
+    root = nc.get_current_config_root(config)
+    host, port, username, password = get_cej_info(root)
+    cmd = [
+        '/usr/bin/mariadb', '-h', host, '-P', str(port), '-u', username,
+        f'--password={password}', f'--connect-timeout={connect_timeout}',
+        '-sN', '-e', query,
+    ]
+    try:
+        ret = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding='utf-8', check=False,
+        )
+    except OSError as exc:
+        return False, str(exc)
+    return ret.returncode == 0, ret.stdout or ''
+
+
+def check_cej_connection(config: str = DEFAULT_MCS_CONF_PATH) -> None:
+    """Ensure CrossEngineSupport credentials can actually log in.
+
+    Unlike validate_cej_credentials (config-only check) this performs a
+    real login to the local MariaDB server, catching wrong/empty passwords
+    and users that can't authenticate over TCP (e.g. root via unix_socket).
+
+    :param config: Columnstore.xml path, defaults to DEFAULT_MCS_CONF_PATH
+    :raises CMAPIBasicError: if credentials are invalid or login failed
+    """
+    try:
+        success, output = run_cej_query('SELECT 1;', config)
+    except CEJError as exc:
+        raise CMAPIBasicError(
+            f'Invalid or missing Cross-Engine credentials: {exc.message}'
+        ) from exc
+    if not success:
+        raise CMAPIBasicError(
+            'Cannot log in to local MariaDB with CrossEngineSupport '
+            f'credentials from Columnstore.xml: {output.strip()}'
+        )
+
+
 def system_ready(config_filename=DEFAULT_MCS_CONF_PATH):
     """Indicates whether the node is ready to accept queries.
 

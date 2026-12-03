@@ -33,7 +33,7 @@ from cmapi_server.controllers.api_clients import (
     UpgradeAgentClient,
 )
 from cmapi_server.exceptions import CMAPIBasicError
-from cmapi_server.helpers import validate_cej_credentials
+from cmapi_server.helpers import check_cej_connection, validate_cej_credentials
 
 
 # install_es constants
@@ -223,7 +223,8 @@ def validate_cej_preupgrade(console: Console) -> None:
     This check runs BEFORE anything is changed so such a customer is warned and
     can fix the credentials first. It handles both encrypted and
     unencrypted CEJ passwords, guaranteeing parity with the validation done at
-    cluster start.
+    cluster start, and additionally performs a real login to the local
+    MariaDB so wrong or empty passwords are caught too.
 
     :param console: Rich console used to print the error message.
     :raises typer.Exit: Exits with code 1 when CEJ credentials are invalid.
@@ -231,6 +232,10 @@ def validate_cej_preupgrade(console: Console) -> None:
     logger = logging.getLogger('mcs_cli')
     try:
         validate_cej_credentials()
+        # Config-level check isn't enough: wrong or empty passwords only
+        # produce a warning there. Correct CEJ credentials are mandatory,
+        # so make sure they can actually log in to the local MariaDB.
+        check_cej_connection()
     except CMAPIBasicError as exc:
         logger.error('Pre-upgrade CEJ credentials check failed: %s', exc.message)
         console.print(
