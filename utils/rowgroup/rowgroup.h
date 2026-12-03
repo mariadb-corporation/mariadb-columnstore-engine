@@ -405,6 +405,10 @@ class RGData
     return !!rowData;
   }
 
+  std::optional<allocators::CountingAllocator<RGDataBufType>> getAllocator() const
+  {
+    return alloc;
+  }
  private:
   uint32_t rowSize = 0;      // can't be.
   uint32_t columnCount = 0;  // shouldn't be, but...

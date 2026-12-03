@@ -455,7 +455,7 @@ class RMMemManager : public MemManager
 class Dumper
 {
  public:
-  Dumper(const compress::CompressInterface* comp, MemManager* mm) : fCompressor(comp), fMM(mm->clone())
+  Dumper(const compress::CompressInterface* comp) : fCompressor(comp)
   {
   }
 
@@ -576,14 +576,12 @@ class Dumper
     {
       size_t newtmpsz = (len + 8191) / 8192 * 8192;
       std::vector<char> tmpvec(newtmpsz);
-      fMM->acquire(newtmpsz - fTmpBuf.size());
       fTmpBuf.swap(tmpvec);
     }
   }
 
  private:
   const compress::CompressInterface* fCompressor;
-  std::unique_ptr<MemManager> fMM;
   std::vector<char> fTmpBuf;
 };
 
@@ -631,14 +629,21 @@ class RowGroupStorage
       {
         fLRU = std::unique_ptr<LRUIface>(new LRUIface());
       }
+      fAllocator = rm->getAllocator<RGDataBufType>(strict ? allocators::AllocMode::STRICT : allocators::AllocMode::NO_CHECK);
     }
     else
     {
       fMM.reset(new MemManager());
       fLRU = std::unique_ptr<LRUIface>(new LRUIface());
+
+      // we cannot create allocator from resource manager, we'll get one from RGData, if we can.
+      if (rowGroupOut->getRGData())
+      {
+        fAllocator = rowGroupOut->getRGData()->getAllocator();
+      }
     }
 
-    fDumper.reset(new Dumper(fCompressor, fMM.get()));
+    fDumper.reset(new Dumper(fCompressor));
 
     auto* curRG = new RGData(*fRowGroupOut, fMaxRows);
     fRowGroupOut->setData(curRG);
@@ -1298,7 +1303,7 @@ class RowGroupStorage
     ret->fUniqId = fUniqId;
     ret->fGeneration = gen;
     ret->fCompressor = fCompressor;
-    ret->fDumper.reset(new Dumper(fCompressor, fMM.get()));
+    ret->fDumper.reset(new Dumper(fCompressor));
     ret->fUseDisk = fUseDisk;
     ret->fMaxRGDataSize = fMaxRGDataSize;
     ret->fLog = fLog;
@@ -1483,14 +1488,13 @@ class RowGroupStorage
 
     if (unlinkDump)
       unlink(fname.c_str());
-    rgdata.reset(new RGData());
+    rgdata.reset(fAllocator ? new RGData(*fAllocator) : new RGData());
+    // deserialization of RGData and StringStore, if used, will use counting allocator.
     rgdata->deserialize(bs, fRowGroupOut->getDataSize(fMaxRows));
     assert(bs.length() == 0);
 
     fRowGroupOut->setData(rgdata.get());
-    auto memSz = observeRGDataSize();
-
-    if (!fMM->acquire(memSz))
+    if (fMM->memOverflow())
     {
       throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
                                logging::ERR_AGGREGATION_TOO_BIG);
@@ -1592,6 +1596,7 @@ class RowGroupStorage
   bool fUseDisk;
   RGDataSizeType fMaxRGDataSize{0};
   DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
+  std::optional<allocators::CountingAllocator<RGDataBufType>> fAllocator{};
 };
 
 /** @brief Internal data for the hashmap */
@@ -1629,7 +1634,7 @@ class RowPosHashStorage
     else
       fMM.reset(new MemManager());
 
-    fDumper.reset(new Dumper(fCompressor, fMM.get()));
+    fDumper.reset(new Dumper(fCompressor));
 
     if (size != 0)
       init(size);
@@ -1696,7 +1701,7 @@ class RowPosHashStorage
     cloned->fUniqId = fUniqId;
     cloned->fGeneration = gen;
     cloned->fCompressor = fCompressor;
-    cloned->fDumper.reset(new Dumper(fCompressor, cloned->fMM.get()));
+    cloned->fDumper.reset(new Dumper(fCompressor));
     if (loadDump)
       cloned->load();
     return cloned;

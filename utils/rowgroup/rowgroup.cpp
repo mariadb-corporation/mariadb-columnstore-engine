@@ -631,7 +631,16 @@ void RGData::deserialize(ByteStream& bs, RGDataSizeType defAmount)
       columnCount = colCountTemp;
       rowSize = rowSizeTemp;
     }
-    rowData.reset(new uint8_t[std::max(amount, defAmount)]);
+    RGDataSizeType allocAmount = std::max(amount, defAmount);
+    if (alloc)
+    {
+      // use counting allocator for allocation.
+      rowData = boost::allocate_shared<RGDataBufType>(*alloc, allocAmount);
+    }
+    else
+    {
+      rowData.reset(new uint8_t[allocAmount]);
+    }
     buf = bs.buf();
     memcpy(rowData.get(), buf, amount);
     bs.advance(amount);
@@ -639,7 +648,16 @@ void RGData::deserialize(ByteStream& bs, RGDataSizeType defAmount)
 
     if (tmp8)
     {
-      strings.reset(new StringStore());
+      // allow StringStore to use counting allocator too.
+      if (alloc)
+      {
+        allocators::CountingAllocator<StringStoreBufType> ssAlloc = *alloc;
+        strings.reset(new StringStore(ssAlloc));
+      }
+      else
+      {
+        strings.reset(new StringStore());
+      }
       strings->deserialize(bs);
     }
     else
