@@ -926,20 +926,23 @@ def run_cej_query(
     query: str,
     config: str = DEFAULT_MCS_CONF_PATH,
     connect_timeout: int = 10,
+    host: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """Run SQL query on local MariaDB using CrossEngineSupport credentials.
+    """Run SQL query on MariaDB using CrossEngineSupport credentials.
 
     :param query: SQL query to execute
     :param config: Columnstore.xml path, defaults to DEFAULT_MCS_CONF_PATH
     :param connect_timeout: client connect timeout in seconds
+    :param host: host to connect to, defaults to CrossEngineSupport Host
+                 (local node)
     :return: (success, stdout+stderr output)
     :raises CEJError: if credentials are missing or can't be decrypted
     """
     nc = NodeConfig()
     root = nc.get_current_config_root(config)
-    host, port, username, password = get_cej_info(root)
+    cej_host, port, username, password = get_cej_info(root)
     cmd = [
-        '/usr/bin/mariadb', '-h', host, '-P', str(port), '-u', username,
+        '/usr/bin/mariadb', '-h', host or cej_host, '-P', str(port), '-u', username,
         f'--password={password}', f'--connect-timeout={connect_timeout}',
         '-sN', '-e', query,
     ]

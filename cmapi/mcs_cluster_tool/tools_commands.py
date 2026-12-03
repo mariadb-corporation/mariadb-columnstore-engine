@@ -1,7 +1,6 @@
 import logging
 import os
 import secrets
-import shlex
 import sys
 import time
 from datetime import datetime, timedelta
@@ -29,7 +28,9 @@ from cmapi_server.controllers.api_clients import (
 )
 from cmapi_server.exceptions import CEJError
 from cmapi_server.handlers.cej import CEJPasswordHandler
-from cmapi_server.helpers import get_active_nodes, get_cej_info, get_config_parser, get_current_key
+from cmapi_server.helpers import (
+    get_active_nodes, get_config_parser, get_current_key, run_cej_query,
+)
 from cmapi_server.managers.transaction import TransactionManager
 from cmapi_server.managers.upgrade.preinstall import PreInstallManager
 from cmapi_server.managers.upgrade.utils import ComparableVersion
@@ -561,14 +562,6 @@ def precheck_replication(active_nodes: list, console: Console) -> bool:
     primary_node_el = root.find('./PrimaryNode')
     primary_node = primary_node_el.text if primary_node_el is not None else None
 
-    try:
-        _, port, username, password = get_cej_info(root)
-    except CEJError as exc:
-        console.print(
-            f'[yellow]Replication precheck skipped: cannot read CEJ credentials: {exc.message}[/yellow]'
-        )
-        return True
-
     non_primary_nodes = [n for n in active_nodes if n != primary_node]
     if not non_primary_nodes:
         console.print(
@@ -579,17 +572,29 @@ def precheck_replication(active_nodes: list, console: Console) -> bool:
     console.print('Checking replication status on non-primary nodes...')
     issues = []
     for node in non_primary_nodes:
-        cmd = (
-            f'MYSQL_PWD={shlex.quote(password)} /usr/bin/mariadb -h {shlex.quote(node)}'
-            f' -P {shlex.quote(str(port))}'
-            f' -u {shlex.quote(username)}'
-            f' --password={shlex.quote(password)}'
-            f' -sN -e "SHOW REPLICA STATUS\\G;"'
-        )
-        success, output = BaseDispatcher.exec_command(cmd)
+        # No trailing ';' after \G: it would be an extra empty statement
+        # and the client fails with "ERROR: No query specified".
+        try:
+            success, output = run_cej_query(
+                'SHOW REPLICA STATUS\\G', host=node
+            )
+        except CEJError as exc:
+            # Normally unreachable: CEJ credentials are validated by an
+            # earlier precheck.
+            console.print(
+                '[yellow]Replication precheck skipped: cannot read CEJ '
+                f'credentials: {exc.message}[/yellow]'
+            )
+            return True
 
         if not success:
-            issues.append(f'Node {node}: failed to connect or run SHOW REPLICA STATUS')
+            logger.error(
+                'Replication precheck on %s failed: %s', node, output.strip()
+            )
+            issues.append(
+                f'Node {node}: failed to connect or run SHOW REPLICA STATUS: '
+                f'{output.strip()}'
+            )
             continue
 
         if not output.strip():

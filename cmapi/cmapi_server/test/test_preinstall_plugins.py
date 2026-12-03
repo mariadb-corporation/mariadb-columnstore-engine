@@ -82,6 +82,12 @@ class TestCejQueryHelpers(unittest.TestCase):
         self.assertIn(f'--password={CEJ_INFO[3]}', cmd)
         self.assertEqual(cmd[-2:], ['-e', 'SELECT 1;'])
 
+    def test_run_cej_query_host_override(self):
+        helpers.run_cej_query('SHOW REPLICA STATUS\\G', host='node2')
+        cmd = self.run.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('-h') + 1], 'node2')
+        self.assertEqual(cmd[-1], 'SHOW REPLICA STATUS\\G')
+
     def test_check_connection_ok(self):
         helpers.check_cej_connection()
 
