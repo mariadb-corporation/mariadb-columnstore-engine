@@ -1597,6 +1597,7 @@ class RowGroupStorage
   RGDataSizeType fMaxRGDataSize{0};
   DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
   std::optional<allocators::CountingAllocator<RGDataBufType>> fAllocator{};
+  RGDataSizeType fMaxRGDataSize{0};
 };
 
 /** @brief Internal data for the hashmap */
@@ -2030,12 +2031,8 @@ void RowAggStorage::dump()
 
   constexpr int64_t freeMemLimit = 50LL * 1024LL * 1024LL;
 
-  // Keep room for one more input batch: fNumOfInputRGPerThread rowgroups whose rows may all be new
-  // groups, each needing an output row and a hash bucket. Acquires are not strict with disk
-  // aggregation on, so this loop is what keeps the aggregation within its memory limit.
   const auto rgSize = getMaxRGDataSize();
-  const int64_t leaveFree =
-      std::max<int64_t>(freeMemLimit, fNumOfInputRGPerThread * rgSize + fMaxRows * getBucketSize());
+  const int64_t leaveFree = std::max(RGDataSizeType(freeMemLimit), fNumOfInputRGPerThread * rgSize * getBucketSize());
   uint64_t freeAttempts{0};
   int64_t freeMem = 0;
   bool hasEvictedRG = false;
@@ -2050,6 +2047,7 @@ void RowAggStorage::dump()
     if (fExtKeys)
       success |= fKeysStorage->dump();
 
+    hasEvictedRG |= success;
     if (!success)
       break;
 
@@ -2059,6 +2057,15 @@ void RowAggStorage::dump()
   if (hasEvictedRG)
   {
     noteSpill();
+    fStorage->ensureRGDataPresence();
+    if (fExtKeys)
+    {
+      fKeysStorage->ensureRGDataPresence();
+    }
+  }
+
+  if (hasEvictedRG)
+  {
     fStorage->ensureRGDataPresence();
     if (fExtKeys)
     {
