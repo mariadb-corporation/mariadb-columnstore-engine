@@ -382,6 +382,7 @@ class RowAggStorage
   rowgroup::RowGroup* fRowGroupOut;
   rowgroup::RowGroup* fKeysRowGroup;
   uint64_t fRandom = 0xc4ceb9fe1a85ec53ULL;  // initial integer to set PRNG up
+  std::optional<allocators::CountingAllocator<RGDataBufType>> allocator{};
 };
 
 }  // namespace rowgroup
