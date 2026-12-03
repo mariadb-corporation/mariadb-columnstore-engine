@@ -1,4 +1,4 @@
-/* Copyright (C) 2021 MariaDB Corporation
+/* Copyright (C) 2021-2026 MariaDB Corporation
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -313,6 +313,8 @@ class RowAggStorage
   void cleanupAll() noexcept;
 
   std::string makeDumpFilename(int32_t gen = -1) const;
+
+  RGDataSizeType getMaxRGDataSize() const;
 
  private:
   static constexpr size_t INIT_SIZE{sizeof(uint64_t)};
