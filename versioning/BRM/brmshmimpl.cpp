@@ -913,6 +913,29 @@ uint64_t BRMVersionedShmBase::currentId() const
   return metadata()->currentDataAreaId.load(std::memory_order_acquire);
 }
 
+bool BRMVersionedShmBase::hasPublishedData(unsigned keyBase)
+{
+  try
+  {
+    bi::shared_memory_object shm(bi::open_only, ShmKeys::keyToName(keyBase + 1).c_str(), bi::read_only);
+    off_t curSize = 0;
+    shm.get_size(curSize);
+
+    if (curSize < static_cast<off_t>(MetadataAreaSize))
+      return false;
+
+    bi::mapped_region region(shm, bi::read_only);
+    auto* meta = static_cast<const ShmMetadata*>(region.get_address());
+
+    return meta->magic.load(std::memory_order_acquire) == ShmMetadata::MetadataMagic &&
+           meta->currentDataAreaId.load(std::memory_order_acquire) != 0;
+  }
+  catch (bi::interprocess_exception&)
+  {
+    return false;
+  }
+}
+
 /* Every slot's name plus the metadata area's, for destroy(). */
 void BRMVersionedShmBase::removeAllNames()
 {
@@ -1365,7 +1388,19 @@ typename BRMVersionedShmImplT<AreaPolicy>::DataAreaPin BRMVersionedShmImplT<Area
     forgetSlotLocked(slot);
   }
 
-  bi::shared_memory_object::remove(name.c_str());
+  // The create below fails with "File exists" if this doesn't remove it, so
+  // say why: in /dev/shm only the owner can, and it is root's when a BRM
+  // tool run as root created it
+  if (!bi::shared_memory_object::remove(name.c_str()) && errno != ENOENT)
+  {
+    int removeErrno = errno;
+    ostringstream os;
+    os << "BRM: can't remove the old shared memory object " << name
+       << " to make a new one: " << strerror(removeErrno)
+       << ". It is probably owned by another user, e.g. root from a BRM tool; "
+       << "remove it as that user (clearShm) and retry";
+    throw runtime_error(os.str());
+  }
 
   DataAreaPin area(AreaPolicy::create(name, size, unrestrictedPerms()));
 
