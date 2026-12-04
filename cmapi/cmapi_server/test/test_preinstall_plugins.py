@@ -8,6 +8,8 @@ from rich.console import Console
 
 from cmapi_server import helpers
 from cmapi_server.exceptions import CEJError, CMAPIBasicError
+from cmapi_server.managers import replication
+from cmapi_server.managers.replication import ReplicationManager
 from cmapi_server.managers.upgrade import preinstall
 from cmapi_server.managers.upgrade.preinstall import PreInstallManager
 from mcs_cluster_tool import install_es_helpers as h
@@ -214,7 +216,7 @@ REPLICA_OK = to_batch()
 
 
 class TestGetReplicaStatus(unittest.TestCase):
-    """Tests for PreInstallManager.get_replica_status.
+    """Tests for ReplicationManager.get_replica_status.
 
     ``run_cej_query`` here stands for whichever connection succeeded: root
     socket is mocked to fail, so the CEJ fallback result is used, except in
@@ -222,9 +224,9 @@ class TestGetReplicaStatus(unittest.TestCase):
     """
 
     def setUp(self):
-        patcher = patch.object(preinstall, 'run_cej_query')
+        patcher = patch.object(replication, 'run_cej_query')
         patcher_root = patch.object(
-            preinstall, 'run_local_root_query',
+            replication, 'run_local_root_query',
             return_value=(False, 'ERROR 1698 (28000)'),
         )
         self.addCleanup(patcher.stop)
@@ -234,7 +236,7 @@ class TestGetReplicaStatus(unittest.TestCase):
 
     def test_root_socket_used_first(self):
         self.run_root.return_value = (True, REPLICA_OK)
-        status = PreInstallManager.get_replica_status()
+        status = ReplicationManager.get_replica_status()
         self.assertTrue(status['configured'])
         self.assertEqual(status['issues'], [])
         self.run_cej_query.assert_not_called()
@@ -246,7 +248,7 @@ class TestGetReplicaStatus(unittest.TestCase):
             'the SUPER, SLAVE MONITOR privilege(s) for this operation',
         )
         with self.assertRaises(CMAPIBasicError) as ctx:
-            PreInstallManager.get_replica_status()
+            ReplicationManager.get_replica_status()
         msg = ctx.exception.message
         self.assertIn('1698', msg)
         self.assertIn('SLAVE MONITOR privilege', msg)
@@ -254,13 +256,13 @@ class TestGetReplicaStatus(unittest.TestCase):
 
     def test_not_configured(self):
         self.run_cej_query.return_value = (True, '')
-        status = PreInstallManager.get_replica_status()
+        status = ReplicationManager.get_replica_status()
         self.assertFalse(status['configured'])
         self.assertEqual(status['issues'], [])
 
     def test_healthy(self):
         self.run_cej_query.return_value = (True, REPLICA_OK)
-        status = PreInstallManager.get_replica_status()
+        status = ReplicationManager.get_replica_status()
         self.assertTrue(status['configured'])
         self.assertEqual(status['issues'], [])
         self.assertEqual(status['io_running'], 'Yes')
@@ -276,7 +278,7 @@ class TestGetReplicaStatus(unittest.TestCase):
                 Seconds_Behind_Master='NULL',
             ),
         )
-        issues = PreInstallManager.get_replica_status()['issues']
+        issues = ReplicationManager.get_replica_status()['issues']
         self.assertEqual(len(issues), 2)
         self.assertIn("'Connecting'", issues[0])
 
@@ -291,7 +293,7 @@ class TestGetReplicaStatus(unittest.TestCase):
                 Last_SQL_Error="Error 'Table t1 doesn't exist'\\nquery: x",
             ),
         )
-        status = PreInstallManager.get_replica_status()
+        status = ReplicationManager.get_replica_status()
         self.assertEqual(status['sql_running'], 'No')
         self.assertEqual(len(status['issues']), 2)
         self.assertIn("Table t1 doesn't exist", status['issues'][1])
@@ -306,13 +308,13 @@ class TestGetReplicaStatus(unittest.TestCase):
             True,
             to_batch(Seconds_Behind_Master='42'),
         )
-        issues = PreInstallManager.get_replica_status()['issues']
+        issues = ReplicationManager.get_replica_status()['issues']
         self.assertEqual(issues, ['Replication lag: 42s behind source'])
 
     def test_query_failure_raises(self):
         self.run_cej_query.return_value = (False, 'ERROR 1698 (28000)')
         with self.assertRaises(CMAPIBasicError) as ctx:
-            PreInstallManager.get_replica_status()
+            ReplicationManager.get_replica_status()
         self.assertIn('1698', ctx.exception.message)
 
 

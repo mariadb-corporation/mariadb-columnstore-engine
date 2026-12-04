@@ -72,9 +72,9 @@ from cmapi_server.managers.application import (
 )
 from cmapi_server.managers.backup_restore import PreUpgradeBackupRestoreManager
 from cmapi_server.managers.process import MCSProcessManager, MDBProcessManager
+from cmapi_server.managers.replication import ReplicationManager
 from cmapi_server.managers.transaction import TransactionManager
 from cmapi_server.managers.upgrade.packages import PackagesManager
-from cmapi_server.managers.upgrade.preinstall import PreInstallManager
 from cmapi_server.managers.upgrade.repo import MariaDBESRepoManager
 from cmapi_server.node_manipulation import is_master, switch_node_maintenance
 from cmapi_server.process_dispatchers.base import BaseDispatcher
@@ -2044,7 +2044,7 @@ class NodeController:
         func_name = 'get_replica_status'
         log_begin(module_logger, func_name)
         try:
-            status = PreInstallManager.get_replica_status()
+            status = ReplicationManager.get_replica_status()
         except CMAPIBasicError as err:
             raise_422_error(module_logger, func_name, err.message)
         response = {'timestamp': str(datetime.now()), **status}
