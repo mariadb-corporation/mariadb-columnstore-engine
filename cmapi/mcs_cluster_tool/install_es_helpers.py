@@ -5,12 +5,19 @@ import os
 import re
 import time
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 import typer
 from rich.console import Console
-from rich.progress import Progress
+from rich.markup import escape
+from rich.progress import (
+    BarColumn, MofNCompleteColumn, Progress, ProgressColumn, SpinnerColumn,
+    Task, TextColumn, TimeElapsedColumn,
+)
+from rich.text import Text
 from rich.table import Table
 
 from cmapi_server.constants import (
@@ -26,7 +33,8 @@ from cmapi_server.controllers.api_clients import (
     UpgradeAgentClient,
 )
 from cmapi_server.exceptions import CMAPIBasicError
-from cmapi_server.helpers import validate_cej_credentials
+from cmapi_server.helpers import check_cej_connection, validate_cej_credentials
+from cmapi_server.managers.network import NetworkManager
 
 
 # install_es constants
@@ -44,6 +52,116 @@ def setup_install_es_logging() -> None:
     for logger_name in ('', 'mcs_cli'):
         current_logger = logging.getLogger(logger_name)
         current_logger.addHandler(new_handler)
+
+
+class _OverallOnlyColumn(ProgressColumn):
+    """Render the wrapped column only for tasks marked with ``overall``."""
+
+    def __init__(self, column: ProgressColumn) -> None:
+        self.column = column
+        super().__init__()
+
+    def render(self, task: Task):
+        if task.fields.get('overall'):
+            return self.column.render(task)
+        return Text('')
+
+
+@dataclass
+class Precheck:
+    """Single pre-upgrade check run by :func:`run_prechecks`.
+
+    :param description: text shown while the check is running.
+    :param done_description: text shown after the check passed.
+    :param func: callable performing the check. It may raise
+        ``CMAPIBasicError`` (message is printed and install_es exits) or
+        ``typer.Exit`` (the check already printed its own error).
+    :param name: optional key under which the result of ``func`` is
+        returned by :func:`run_prechecks`. Unnamed check results are dropped.
+    """
+    description: str
+    done_description: str
+    func: Callable[[], Any]
+    name: Optional[str] = None
+
+
+def run_prechecks(console: Console, checks: List[Precheck]) -> Dict[str, Any]:
+    """Run pre-upgrade checks displaying a progress bar.
+
+    Shows an overall ``N/M`` bar plus one spinner line per check that turns
+    into a green check mark or a red cross. Stops on the first failure.
+    Must not be used for interactive checks (prompts), because the live
+    progress display would interfere with user input.
+
+    :param console: Rich console to render the progress on.
+    :param checks: ordered list of checks to run.
+    :return: dict mapping each named check's ``name`` to its result.
+    :raises ValueError: if two checks share the same ``name``.
+    :raises typer.Exit: with code 1 if any check fails.
+    """
+    names = [check.name for check in checks if check.name is not None]
+    duplicates = {name for name in names if names.count(name) > 1}
+    if duplicates:
+        raise ValueError(f'Duplicate precheck names: {sorted(duplicates)}')
+
+    logger = logging.getLogger('mcs_cli')
+    results: Dict[str, Any] = {}
+    failed_check: Optional[Precheck] = None
+    failed_exc: Optional[BaseException] = None
+    with Progress(
+        SpinnerColumn(),
+        TextColumn('[progress.description]{task.description}'),
+        _OverallOnlyColumn(BarColumn()),
+        _OverallOnlyColumn(MofNCompleteColumn()),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        overall = progress.add_task(
+            '[bold]Pre-upgrade checks', total=len(checks), overall=True
+        )
+        for check in checks:
+            task_id = progress.add_task(f'  {check.description}', total=None)
+            logger.info('Precheck: %s', check.description)
+            try:
+                result = check.func()
+            except BaseException as exc:
+                failed_check, failed_exc = check, exc
+                progress.update(
+                    task_id, description=f'  [red]{check.description} ✗',
+                    total=1, completed=1,
+                )
+                progress.update(
+                    overall, description='[bold red]Pre-upgrade checks failed ✗'
+                )
+                break
+            if check.name is not None:
+                results[check.name] = result
+            progress.update(
+                task_id, description=f'  [green]{check.done_description} ✓',
+                total=1, completed=1,
+            )
+            progress.advance(overall)
+        else:
+            progress.update(
+                overall, description='[bold green]Pre-upgrade checks passed ✓'
+            )
+
+    # Report the failure only after the live display has been closed.
+    if failed_exc is not None:
+        if isinstance(failed_exc, CMAPIBasicError):
+            logger.error(
+                'Precheck "%s" failed: %s',
+                failed_check.description, failed_exc.message,
+            )
+            console.print('[red]ERROR:[/red] Pre-upgrade check failed:')
+            console.print(f'[red]{escape(failed_exc.message)}[/red]')
+            console.print(
+                '[yellow]Nothing has been changed yet. Fix the issue '
+                'and retry.[/yellow]'
+            )
+            raise typer.Exit(code=1) from failed_exc
+        raise failed_exc
+    return results
 
 
 def validate_es_token_and_version(
@@ -106,7 +224,8 @@ def validate_cej_preupgrade(console: Console) -> None:
     This check runs BEFORE anything is changed so such a customer is warned and
     can fix the credentials first. It handles both encrypted and
     unencrypted CEJ passwords, guaranteeing parity with the validation done at
-    cluster start.
+    cluster start, and additionally performs a real login to the local
+    MariaDB so wrong or empty passwords are caught too.
 
     :param console: Rich console used to print the error message.
     :raises typer.Exit: Exits with code 1 when CEJ credentials are invalid.
@@ -114,6 +233,10 @@ def validate_cej_preupgrade(console: Console) -> None:
     logger = logging.getLogger('mcs_cli')
     try:
         validate_cej_credentials()
+        # Config-level check isn't enough: wrong or empty passwords only
+        # produce a warning there. Correct CEJ credentials are mandatory,
+        # so make sure they can actually log in to the local MariaDB.
+        check_cej_connection()
     except CMAPIBasicError as exc:
         logger.error('Pre-upgrade CEJ credentials check failed: %s', exc.message)
         console.print(
@@ -441,6 +564,20 @@ def stop_upgrade_agents_on_cluster(
             results[node] = False
 
     return results
+
+
+def is_same_host(first: str, second: str) -> bool:
+    """Check whether two node names/IPs refer to the same host.
+
+    Columnstore.xml may mix hostnames and IPs (eg PrimaryNode is a hostname
+    while ActiveNodes are IPs), so compare resolved addresses, not strings.
+    """
+    if first == second:
+        return True
+    first_ips = set(NetworkManager.resolve_hostname_to_ips(first))
+    if not first_ips:
+        return False
+    return bool(first_ips & set(NetworkManager.resolve_hostname_to_ips(second)))
 
 
 def build_node_client(node: str, request_timeout: float = None) -> NodeControllerClient:
