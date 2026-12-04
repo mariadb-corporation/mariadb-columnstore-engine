@@ -922,11 +922,40 @@ def validate_cej_credentials(config: str = DEFAULT_MCS_CONF_PATH) -> None:
         ) from exc
 
 
+def _run_mariadb_client(
+    conn_args: list, query: str, connect_timeout: int, column_names: bool,
+) -> Tuple[bool, str]:
+    """Run mariadb CLI client with given connection args and SQL query.
+
+    :return: (success, output): stdout only on success (so client warnings
+             on stderr can't break parsing of query results), stderr+stdout
+             on failure
+    """
+    cmd = [
+        '/usr/bin/mariadb', *conn_args,
+        f'--connect-timeout={connect_timeout}',
+        '-s' if column_names else '-sN', '-e', query,
+    ]
+    try:
+        ret = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='utf-8', check=False,
+        )
+    except OSError as exc:
+        return False, str(exc)
+    if ret.returncode == 0:
+        if ret.stderr:
+            logging.debug('mariadb client stderr: %s', ret.stderr.strip())
+        return True, ret.stdout or ''
+    return False, (ret.stderr or '') + (ret.stdout or '')
+
+
 def run_cej_query(
     query: str,
     config: str = DEFAULT_MCS_CONF_PATH,
     connect_timeout: int = 10,
     host: Optional[str] = None,
+    column_names: bool = False,
 ) -> Tuple[bool, str]:
     """Run SQL query on MariaDB using CrossEngineSupport credentials.
 
@@ -935,25 +964,41 @@ def run_cej_query(
     :param connect_timeout: client connect timeout in seconds
     :param host: host to connect to, defaults to CrossEngineSupport Host
                  (local node)
+    :param column_names: print column names header line (batch,
+                         tab-separated output), defaults to False
     :return: (success, stdout+stderr output)
     :raises CEJError: if credentials are missing or can't be decrypted
     """
     nc = NodeConfig()
     root = nc.get_current_config_root(config)
     cej_host, port, username, password = get_cej_info(root)
-    cmd = [
-        '/usr/bin/mariadb', '-h', host or cej_host, '-P', str(port), '-u', username,
-        f'--password={password}', f'--connect-timeout={connect_timeout}',
-        '-sN', '-e', query,
+    conn_args = [
+        '-h', host or cej_host, '-P', str(port), '-u', username,
+        f'--password={password}',
     ]
-    try:
-        ret = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            encoding='utf-8', check=False,
-        )
-    except OSError as exc:
-        return False, str(exc)
-    return ret.returncode == 0, ret.stdout or ''
+    return _run_mariadb_client(conn_args, query, connect_timeout, column_names)
+
+
+def run_local_root_query(
+    query: str,
+    connect_timeout: int = 10,
+    column_names: bool = False,
+) -> Tuple[bool, str]:
+    """Run SQL query on local MariaDB as root via unix socket.
+
+    No host/user/password are passed, so the client connects through the
+    local socket as the current OS user. CMAPI runs as OS root, and
+    root@localhost uses unix_socket authentication by default, so this
+    gives full privileges without any stored credentials. Fails if
+    unix_socket auth for root was disabled on the server.
+
+    :param query: SQL query to execute
+    :param connect_timeout: client connect timeout in seconds
+    :param column_names: print column names header line (batch,
+                         tab-separated output), defaults to False
+    :return: (success, stdout+stderr output)
+    """
+    return _run_mariadb_client([], query, connect_timeout, column_names)
 
 
 def check_cej_connection(config: str = DEFAULT_MCS_CONF_PATH) -> None:

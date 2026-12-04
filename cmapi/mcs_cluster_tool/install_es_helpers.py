@@ -34,6 +34,7 @@ from cmapi_server.controllers.api_clients import (
 )
 from cmapi_server.exceptions import CMAPIBasicError
 from cmapi_server.helpers import check_cej_connection, validate_cej_credentials
+from cmapi_server.managers.network import NetworkManager
 
 
 # install_es constants
@@ -563,6 +564,20 @@ def stop_upgrade_agents_on_cluster(
             results[node] = False
 
     return results
+
+
+def is_same_host(first: str, second: str) -> bool:
+    """Check whether two node names/IPs refer to the same host.
+
+    Columnstore.xml may mix hostnames and IPs (eg PrimaryNode is a hostname
+    while ActiveNodes are IPs), so compare resolved addresses, not strings.
+    """
+    if first == second:
+        return True
+    first_ips = set(NetworkManager.resolve_hostname_to_ips(first))
+    if not first_ips:
+        return False
+    return bool(first_ips & set(NetworkManager.resolve_hostname_to_ips(second)))
 
 
 def build_node_client(node: str, request_timeout: float = None) -> NodeControllerClient:
