@@ -24,6 +24,7 @@ import requests
 from tracing.traced_session import get_traced_session
 from tracing.traced_aiohttp import create_traced_async_session
 
+from cmapi_server.config_version import get_config_version
 from cmapi_server.exceptions import CEJError, CMAPIBasicError
 # Bug in pylint https://github.com/PyCQA/pylint/issues/4584
 requests.packages.urllib3.disable_warnings()  # pylint: disable=no-member
@@ -484,7 +485,8 @@ def broadcast_stateful_config(stateful_config_dict: dict[str, Any]) -> None:
 # Might be more appropriate to put these in node_manipulation?
 def update_revision_and_manager(
     input_config_filename: Optional[str] = None,
-    output_config_filename: Optional[str] = None
+    output_config_filename: Optional[str] = None,
+    bump_term: bool = False
 ):
     """Update MCS xml config revision and cluster manager tags.
 
@@ -492,6 +494,9 @@ def update_revision_and_manager(
     :type input_config_filename: Optional[str], optional
     :param output_config_filename: _description_, defaults to None
     :type output_config_filename: Optional[str], optional
+    :param bump_term: also start a new config term, used when failover takes
+                      over the cluster, defaults to False
+    :type bump_term: bool, optional
     """
     nc = NodeConfig()
 
@@ -504,6 +509,9 @@ def update_revision_and_manager(
         rev_node = root.find('./ConfigRevision')
         cur_revision = int(rev_node.text) + 1
         rev_node.text = str(cur_revision)
+        if bump_term:
+            term_node = get_or_create_child_xml_node(root, 'ConfigTerm')
+            term_node.text = str(get_config_version(root).term + 1)
         root.find('./ClusterManager').text = str(
             nc.get_module_net_address(root=root, module_id=1)
         )
@@ -696,9 +704,9 @@ def get_current_config_file(
     if len(desired_nodes) <= 1:
         return True
 
-    current_rev = int(root.find('ConfigRevision').text)
+    current_version = get_config_version(root)
     cluster_name = root.find('ClusterName').text
-    highest_rev = current_rev
+    highest_version = current_version
     highest_node = 'localhost'
     highest_config = nc.to_string(root)
 
@@ -738,9 +746,14 @@ def get_current_config_file(
             continue
         nodes_in_same_cluster += 1
         rev_node = tmp_root.find('ConfigRevision')
-        if rev_node is None or int(rev_node.text) <= highest_rev:
+        if rev_node is None:
             continue
-        highest_rev = int(rev_node.text)
+        # the term goes first: a node that was evicted by failover can have
+        # a higher revision than the nodes that took over
+        node_version = get_config_version(tmp_root)
+        if node_version <= highest_version:
+            continue
+        highest_version = node_version
         highest_config = config
         highest_node = node
 
@@ -764,7 +777,7 @@ def get_current_config_file(
             logging.error(err.message)
         return False
 
-    if highest_rev != current_rev:
+    if highest_version != current_version:
         logging.info(
             'get_current_config_file(): Accepted the config file from'
             f' {highest_node}'

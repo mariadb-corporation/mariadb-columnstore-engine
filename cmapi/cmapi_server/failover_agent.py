@@ -8,7 +8,7 @@ import time
 
 import requests
 
-from cmapi_server import helpers, node_manipulation
+from cmapi_server import fencing, helpers, node_manipulation
 from cmapi_server.constants import DEFAULT_MCS_CONF_PATH
 from cmapi_server.exceptions import CMAPIBasicError
 from cmapi_server.managers.process import MCSProcessManager
@@ -22,6 +22,10 @@ logger = logging.getLogger('failover_agent')
 
 
 class FailoverAgent(AgentBase):
+
+    def __init__(self):
+        # nodes the running transaction removes from the cluster
+        self._evicted_nodes = []
 
     def activateNodes(
         self, nodes, input_config_filename=DEFAULT_MCS_CONF_PATH,
@@ -144,13 +148,22 @@ class FailoverAgent(AgentBase):
                 time.sleep(1)
             count += 1
         logger.info(f'FA.startTransaction(): started transaction {txn_id}')
+        self._evicted_nodes = list(remove_nodes)
         return (txn_id, nodes)
 
 
     # These shouldn't throw for now
     def commitTransaction(self, txn_id, nodes, **kwargs):
         try:
-            helpers.update_revision_and_manager()
+            # The removed nodes are not part of the transaction and will not
+            # get the new config. Stop them before the nodes that are left
+            # start a new controllernode.
+            if self._evicted_nodes:
+                fencing.fence_nodes(self._evicted_nodes)
+                self._evicted_nodes = []
+            # a new term, so that the config of a removed node that is
+            # still running can never win against this one
+            helpers.update_revision_and_manager(bump_term=True)
             # broadcacting new config invokes node restart
             helpers.broadcast_new_config(nodes=nodes)
             helpers.commit_transaction(txn_id, nodes=nodes)
