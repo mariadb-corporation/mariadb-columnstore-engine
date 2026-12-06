@@ -3,8 +3,11 @@ from __future__ import annotations
 import logging
 import os.path
 import socket
+import threading
 import time
+from contextlib import contextmanager
 from copy import deepcopy
+from functools import wraps
 from time import sleep
 from typing import Optional
 
@@ -35,6 +38,19 @@ PROCESS_DISPATCHERS: dict[str, type[BaseDispatcher]] = {
 PRIMARY_PROGS = ('controllernode', 'DMLProc', 'DDLProc')
 
 
+def _tracked_operation(func):
+    """Mark a start/stop sequence as running while the wrapped call is active.
+
+    Failover checks the state of the local MCS processes. While CMAPI itself
+    is starting or stopping them, a missing process is expected, not a failure.
+    """
+    @wraps(func)
+    def wrapper(cls, *args, **kwargs):
+        with cls.operation():
+            return func(cls, *args, **kwargs)
+    return wrapper
+
+
 class MCSProcessManager:
     """Class to run process operations.
 
@@ -45,6 +61,26 @@ class MCSProcessManager:
     mcs_version_info = None
     dispatcher_name = None
     process_dispatcher: BaseDispatcher = None
+    _ops_lock = threading.Lock()
+    _ops_in_flight = 0
+
+    @classmethod
+    @contextmanager
+    def operation(cls):
+        """Context manager marking a CMAPI driven start/stop as in flight."""
+        with cls._ops_lock:
+            cls._ops_in_flight += 1
+        try:
+            yield
+        finally:
+            with cls._ops_lock:
+                cls._ops_in_flight -= 1
+
+    @classmethod
+    def is_busy(cls) -> bool:
+        """Check if CMAPI is starting or stopping MCS processes right now."""
+        with cls._ops_lock:
+            return cls._ops_in_flight > 0
 
     @classmethod
     def _get_prog_name(cls, name: str) -> str:
@@ -431,6 +467,30 @@ class MCSProcessManager:
         ]
 
     @classmethod
+    def get_missing_mcs_procs(
+        cls, is_primary: bool, is_read_replica: bool = False
+    ) -> list[str]:
+        """Get the names of expected MCS processes that are not running.
+
+        StorageManager is not checked: it is started conditionally (only when
+        S3 storage is used) as a dependency of mcs-loadbrm, so its absence
+        doesn't mean the node is broken.
+
+        :param is_primary: is node primary or not
+        :param is_read_replica: is node a read replica, WriteEngineServer
+                                is not expected there
+        :return: sorted list of the names of processes that are not running
+        """
+        expected = set(
+            cls._get_sorted_progs(
+                is_primary=is_primary, is_read_replica=is_read_replica
+            )
+        )
+        expected.discard(MCSProgs.STORAGE_MANAGER.value)
+        running = {proc['name'] for proc in cls.get_running_mcs_procs()}
+        return sorted(expected - running)
+
+    @classmethod
     def is_node_processes_ok(
         cls, is_primary: bool, node_stopped: bool
     ) -> bool:
@@ -452,6 +512,7 @@ class MCSProcessManager:
         return set(node_progs) == set(p['name'] for p in running_procs)
 
     @classmethod
+    @_tracked_operation
     def start_node(
         cls,
         is_primary: bool,
@@ -491,6 +552,7 @@ class MCSProcessManager:
                 raise CMAPIBasicError(f'Error while starting "{prog_name}".')
 
     @classmethod
+    @_tracked_operation
     def stop_node(
         cls,
         is_primary: bool,
