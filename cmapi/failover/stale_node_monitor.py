@@ -11,7 +11,6 @@ until it is added again.
 """
 import logging
 import threading
-import time
 from typing import Optional
 
 import requests
@@ -38,13 +37,13 @@ class StaleNodeMonitor:
     def __init__(self, config, check_interval: float = DEFAULT_CHECK_INTERVAL_SECS):
         self._config = config
         self._check_interval = check_interval
-        self._die = False
+        self._stop_event = threading.Event()
         self._runner = None
         self._hits = 0
         self._logger = logging.getLogger('stale_node_monitor')
 
     def start(self):
-        self._die = False
+        self._stop_event.clear()
         if self._runner and self._runner.is_alive():
             return
         self._runner = threading.Thread(
@@ -53,21 +52,21 @@ class StaleNodeMonitor:
         self._runner.start()
 
     def stop(self):
-        self._die = True
+        self._stop_event.set()
         if self._runner and threading.current_thread() is not self._runner:
             self._runner.join(timeout=self._check_interval + PEER_REQUEST_TIMEOUT_SECS)
 
     def monitor(self):
         self._logger.info('Starting the stale node monitor.')
-        while not self._die:
+        while not self._stop_event.is_set():
             try:
                 self.check()
             except Exception:
                 self._logger.error(
                     'Stale node monitor caught an exception.', exc_info=True
                 )
-            if not self._die:
-                time.sleep(self._check_interval)
+            # wakes up at once when the monitor is stopped
+            self._stop_event.wait(self._check_interval)
         self._logger.info('Stale node monitor exited normally.')
 
     def _get_peer_config(self, peer: str, headers: dict) -> Optional[str]:
@@ -79,7 +78,9 @@ class StaleNodeMonitor:
             )
             resp.raise_for_status()
             return resp.json()['config']
-        except (requests.RequestException, KeyError, ValueError) as err:
+        except (
+            requests.RequestException, KeyError, ValueError, TypeError
+        ) as err:
             self._logger.debug(f'Could not get the config of {peer}: {err}')
             return None
 
@@ -99,7 +100,11 @@ class StaleNodeMonitor:
             self._hits = 0
             return False
         local_version = get_config_version(local_root)
-        cluster_name = local_root.find('./ClusterName').text
+        cluster_name_node = local_root.find('./ClusterName')
+        if cluster_name_node is None or not cluster_name_node.text:
+            self._hits = 0
+            return False
+        cluster_name = cluster_name_node.text
         headers = {
             'x-api-key': get_current_key(get_config_parser(CMAPI_CONF_PATH))
         }
@@ -110,7 +115,13 @@ class StaleNodeMonitor:
             peer_xml = self._get_peer_config(peer, headers)
             if peer_xml is None:
                 continue
-            peer_root = node_config.get_root_from_string(peer_xml)
+            try:
+                peer_root = node_config.get_root_from_string(peer_xml)
+            except Exception as err:
+                self._logger.warning(
+                    f'Could not parse the config of {peer}: {err}'
+                )
+                continue
             name = peer_root.find('./ClusterName')
             if name is None or name.text != cluster_name:
                 continue

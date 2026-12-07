@@ -142,6 +142,29 @@ class StaleNodeMonitorTestCase(unittest.TestCase):
         self.monitor.check()
         self.assertTrue(self.monitor.check())
 
+    def test_peer_with_invalid_xml_is_skipped(self):
+        self.peer_xml = {
+            PEERS[0]: 'not xml', PEERS[1]: self.removed_from_cluster()
+        }
+        self.monitor.check()
+        self.assertTrue(self.monitor.check())
+
+    def test_cluster_without_a_name_is_left_alone(self):
+        self.local_xml = self.local_xml.replace(
+            '<ClusterName>MyCluster</ClusterName>', ''
+        )
+        self.peer_xml = {p: self.removed_from_cluster() for p in PEERS}
+        for _ in range(3):
+            self.assertFalse(self.monitor.check())
+        self.mocks['manager'].stop_node.assert_not_called()
+
+    def test_stop_does_not_wait_for_the_check_interval(self):
+        monitor = StaleNodeMonitor(self.config, check_interval=60)
+        monitor.check = MagicMock(return_value=False)
+        monitor.start()
+        monitor.stop()
+        self.assertFalse(monitor._runner.is_alive())
+
     def test_deactivated_node_has_nothing_to_stop(self):
         self.local_xml = make_config(5, 1, [ME, *PEERS], active=PEERS)
         self.peer_xml = {p: self.removed_from_cluster() for p in PEERS}
@@ -179,6 +202,10 @@ class PeerConfigTestCase(unittest.TestCase):
 
     def test_returns_none_when_the_peer_is_down(self):
         self.session.request.side_effect = requests.ConnectionError('down')
+        self.assertIsNone(self.monitor._get_peer_config('10.0.0.2', {}))
+
+    def test_returns_none_when_the_answer_is_not_an_object(self):
+        self.session.request.return_value.json.return_value = ['config']
         self.assertIsNone(self.monitor._get_peer_config('10.0.0.2', {}))
 
     def test_returns_none_on_an_unexpected_answer(self):

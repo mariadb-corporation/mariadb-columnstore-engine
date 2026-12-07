@@ -63,7 +63,8 @@ def fence_nodes(
     :param join_timeout: max time to wait for all of the nodes, seconds
     :return: node -> True if the node confirmed that it stopped
     """
-    nodes = list(nodes)
+    # without duplicates, keeping the order
+    nodes = list(dict.fromkeys(nodes))
     fenced: dict[str, bool] = {}
     if not nodes:
         return fenced

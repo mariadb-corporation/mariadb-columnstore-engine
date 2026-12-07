@@ -26,6 +26,11 @@ class FencingTestCase(unittest.TestCase):
         self.assertEqual({}, fencing.fence_nodes([]))
         self.session.request.assert_not_called()
 
+    def test_every_node_is_fenced_once(self):
+        result = fencing.fence_nodes(['10.0.0.2', '10.0.0.3', '10.0.0.2'])
+        self.assertEqual(['10.0.0.2', '10.0.0.3'], list(result))
+        self.assertEqual(2, self.session.request.call_count)
+
     def test_sends_shutdown_to_every_node(self):
         result = fencing.fence_nodes(['10.0.0.2', '10.0.0.3'])
         self.assertEqual({'10.0.0.2': True, '10.0.0.3': True}, result)
@@ -130,6 +135,23 @@ class FailoverAgentFencingTestCase(unittest.TestCase):
         txn_id, nodes = agent.startTransaction(extra_nodes=['10.0.0.4'])
         agent.commitTransaction(txn_id, nodes)
         self.fencing.fence_nodes.assert_not_called()
+
+    def test_rolled_back_transaction_fences_nothing(self):
+        agent = FailoverAgent()
+        txn_id, nodes = agent.startTransaction(remove_nodes=['10.0.0.2'])
+        agent.rollbackTransaction(txn_id, nodes)
+        agent.commitTransaction(txn_id, nodes)
+        self.fencing.fence_nodes.assert_not_called()
+
+    def test_transactions_do_not_share_evicted_nodes(self):
+        self.helpers.start_transaction.side_effect = [
+            (True, 1, ['10.0.0.1']), (True, 2, ['10.0.0.1'])
+        ]
+        agent = FailoverAgent()
+        first, nodes = agent.startTransaction(remove_nodes=['10.0.0.2'])
+        second, _ = agent.startTransaction(remove_nodes=['10.0.0.3'])
+        agent.commitTransaction(first, nodes)
+        self.fencing.fence_nodes.assert_called_once_with(['10.0.0.2'])
 
     def test_nodes_are_fenced_only_once(self):
         agent = FailoverAgent()

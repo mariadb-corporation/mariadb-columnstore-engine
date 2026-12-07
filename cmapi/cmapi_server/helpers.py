@@ -510,8 +510,9 @@ def update_revision_and_manager(
         cur_revision = int(rev_node.text) + 1
         rev_node.text = str(cur_revision)
         if bump_term:
+            current_term = get_config_version(root).term
             term_node = get_or_create_child_xml_node(root, 'ConfigTerm')
-            term_node.text = str(get_config_version(root).term + 1)
+            term_node.text = str(current_term + 1)
         root.find('./ClusterManager').text = str(
             nc.get_module_net_address(root=root, module_id=1)
         )

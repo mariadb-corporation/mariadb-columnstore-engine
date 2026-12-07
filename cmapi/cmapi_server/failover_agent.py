@@ -24,8 +24,9 @@ logger = logging.getLogger('failover_agent')
 class FailoverAgent(AgentBase):
 
     def __init__(self):
-        # nodes the running transaction removes from the cluster
-        self._evicted_nodes = []
+        super().__init__()
+        # txn_id -> nodes that transaction removes from the cluster
+        self._evicted_nodes = {}
 
     def activateNodes(
         self, nodes, input_config_filename=DEFAULT_MCS_CONF_PATH,
@@ -148,7 +149,7 @@ class FailoverAgent(AgentBase):
                 time.sleep(1)
             count += 1
         logger.info(f'FA.startTransaction(): started transaction {txn_id}')
-        self._evicted_nodes = list(remove_nodes)
+        self._evicted_nodes[txn_id] = list(remove_nodes)
         return (txn_id, nodes)
 
 
@@ -158,9 +159,9 @@ class FailoverAgent(AgentBase):
             # The removed nodes are not part of the transaction and will not
             # get the new config. Stop them before the nodes that are left
             # start a new controllernode.
-            if self._evicted_nodes:
-                fencing.fence_nodes(self._evicted_nodes)
-                self._evicted_nodes = []
+            evicted = self._evicted_nodes.pop(txn_id, [])
+            if evicted:
+                fencing.fence_nodes(evicted)
             # a new term, so that the config of a removed node that is
             # still running can never win against this one
             helpers.update_revision_and_manager(bump_term=True)
@@ -182,6 +183,7 @@ class FailoverAgent(AgentBase):
 
 
     def rollbackTransaction(self, txn_id, nodes):
+        self._evicted_nodes.pop(txn_id, None)
         try:
             helpers.rollback_transaction(txn_id, nodes = nodes)
         except Exception:
