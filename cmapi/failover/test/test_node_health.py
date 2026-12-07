@@ -153,10 +153,28 @@ class NodeHealthTestCase(unittest.TestCase):
         self.assertTrue(self._tick(1))
         self.assertFalse(self._tick(10))
 
-    def test_check_error_counts_as_healthy(self):
+    def test_check_error_on_healthy_node_stays_healthy(self):
         self.manager.get_missing_mcs_procs.side_effect = RuntimeError('boom')
         self.assertTrue(self.health.is_healthy())
         self.assertTrue(self._tick(60))
+
+    def test_check_error_keeps_unhealthy_state(self):
+        self.manager.get_missing_mcs_procs.return_value = ['PrimProc']
+        self.health.is_healthy()
+        self.assertFalse(self._tick(10))
+        self.manager.get_missing_mcs_procs.side_effect = RuntimeError('boom')
+        self.assertFalse(self._tick(1))
+        self.manager.get_missing_mcs_procs.side_effect = None
+        self.manager.get_missing_mcs_procs.return_value = []
+        self.assertTrue(self._tick(1))
+
+    def test_check_error_keeps_the_grace_period(self):
+        self.manager.get_missing_mcs_procs.return_value = ['PrimProc']
+        self.health.is_healthy()
+        self.manager.get_missing_mcs_procs.side_effect = RuntimeError('boom')
+        self.assertTrue(self._tick(6))
+        self.manager.get_missing_mcs_procs.side_effect = None
+        self.assertFalse(self._tick(4))
 
     def test_result_is_cached_between_checks(self):
         self.health.is_healthy()

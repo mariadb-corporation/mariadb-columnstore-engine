@@ -32,7 +32,7 @@ class NodeHealth:
     maintenance state, CMAPI is not starting or stopping the processes and no
     CMAPI transaction is open on this node (cluster wide operations such as
     an interactive "mcs cluster stop" stop processes on purpose inside one).
-    Any error while checking counts as healthy, so a bug here can never
+    An error while checking keeps the current state, so a bug here can never
     get a working node evicted.
     """
 
@@ -69,11 +69,11 @@ class NodeHealth:
                 missing = self._get_missing_procs()
             except Exception:
                 self._logger.warning(
-                    'Failed to check the MCS processes, assuming the node '
-                    'is healthy.',
+                    'Failed to check the MCS processes, keeping the current '
+                    'state.',
                     exc_info=True
                 )
-                missing = []
+                return self._healthy
 
             if not missing:
                 if not self._healthy:

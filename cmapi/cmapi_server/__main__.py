@@ -206,7 +206,9 @@ if __name__ == '__main__':
     # code below not starting "real" failover background thread
     FailoverBackgroundThread(
         cherrypy.engine, turn_on_failover, check_node_health,
-        txn_open=lambda: bool(app.config.get('txn', {}).get('manager_address'))
+        txn_open=lambda: bool(
+            (app.config.get('txn') or {}).get('manager_address')
+        )
     ).subscribe()
     cherrypy.engine.certificate_monitor = plugins.BackgroundTask(
         3600, CertificateManager.renew_certificate
