@@ -160,6 +160,7 @@ chmod 777 $scratchDir
 mkdir /mnt/tmp > /dev/null 2>&1
 
 if [ $user = "root" ]; then
+    LDCONFIG_NOTRIGGER=1 PATH="$PATH:/sbin:/usr/sbin" ldconfig >/dev/null 2>&1 || true
 	#setup the columnstore service script
     rm -f /etc/init.d/columnstore >/dev/null 2>&1
     rm -f /etc/default/columnstore

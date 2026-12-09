@@ -2,7 +2,10 @@
 
 set -e
 
+LDCONFIG_NOTRIGGER=1 PATH="$PATH:/sbin:/usr/sbin" ldconfig >/dev/null 2>&1 || true
+
 # Install ColumnStore
 columnstore-post-install install
+
 
 #DEBHELPER#
