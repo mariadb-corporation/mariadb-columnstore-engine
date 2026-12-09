@@ -42,6 +42,7 @@ using namespace boost;
 #include "objectreader.h"
 #include "calpontselectexecutionplan.h"
 #include "simplefilter.h"
+#include "constantfilter.h"
 #include "aggregatecolumn.h"
 #include "functioncolumn.h"
 
@@ -57,31 +58,63 @@ using namespace joblist;
 
 namespace execplan
 {
-void getWindowFunctionCols(execplan::ParseTree* n, void* obj)
-{
-  vector<WindowFunctionColumn*>* list = reinterpret_cast<vector<WindowFunctionColumn*>*>(obj);
-  TreeNode* tn = n->data();
-  WindowFunctionColumn* afc = dynamic_cast<WindowFunctionColumn*>(tn);
-  ArithmeticColumn* ac = dynamic_cast<ArithmeticColumn*>(tn);
-  FunctionColumn* fc = dynamic_cast<FunctionColumn*>(tn);
-  SimpleFilter* sf = dynamic_cast<SimpleFilter*>(tn);
 
-  if (afc)
-    list->push_back(afc);
-  else if (ac)
+namespace
+{
+
+void collectWindowFunctionCols(TreeNode* tn, vector<WindowFunctionColumn*>& list);
+
+void collectWindowFunctionColsFromFilter(SimpleFilter* sf, vector<WindowFunctionColumn*>& list)
+{
+  collectWindowFunctionCols(sf->lhs(), list);
+  collectWindowFunctionCols(sf->rhs(), list);
+}
+
+void collectWindowFunctionCols(TreeNode* tn, vector<WindowFunctionColumn*>& list)
+{
+  if (!tn)
   {
-    if (ac->hasWindowFunc())  // adds window functions to list
-      list->insert(list->end(), ac->windowfunctionColumnList().begin(), ac->windowfunctionColumnList().end());
+    return;
   }
-  else if (fc)
+
+  if (auto* wfc = dynamic_cast<WindowFunctionColumn*>(tn))
+  {
+    list.push_back(wfc);
+  }
+  else if (auto* ac = dynamic_cast<ArithmeticColumn*>(tn))
+  {
+    if (ac->hasWindowFunc())
+    {
+      list.insert(list.end(), ac->windowfunctionColumnList().begin(), ac->windowfunctionColumnList().end());
+    }
+  }
+  else if (auto* fc = dynamic_cast<FunctionColumn*>(tn))
   {
     if (fc->hasWindowFunc())
-      list->insert(list->end(), fc->windowfunctionColumnList().begin(), fc->windowfunctionColumnList().end());
+    {
+      list.insert(list.end(), fc->windowfunctionColumnList().begin(), fc->windowfunctionColumnList().end());
+    }
   }
-  else if (sf)
+  else if (auto* sf = dynamic_cast<SimpleFilter*>(tn))
   {
-    list->insert(list->end(), sf->windowfunctionColumnList().begin(), sf->windowfunctionColumnList().end());
+    collectWindowFunctionColsFromFilter(sf, list);
   }
+  else if (auto* cf = dynamic_cast<ConstantFilter*>(tn))
+  {
+    collectWindowFunctionCols(cf->col().get(), list);
+    for (const auto& f : cf->filterList())
+    {
+      collectWindowFunctionColsFromFilter(f.get(), list);
+    }
+  }
+}
+
+}  // namespace
+
+void getWindowFunctionCols(execplan::ParseTree* n, void* obj)
+{
+  auto* list = reinterpret_cast<vector<WindowFunctionColumn*>*>(obj);
+  collectWindowFunctionCols(n->data(), *list);
 }
 
 /**
