@@ -9,6 +9,7 @@ from .agent_comm import AgentComm
 from .shared_storage_monitor import SharedStorageMonitor
 
 from cmapi_server.managers.application import AppStatefulConfig
+from .stale_node_monitor import StaleNodeMonitor
 
 
 class NodeMonitor:
@@ -36,6 +37,7 @@ class NodeMonitor:
         # Pass heartbeat history to shared storage monitor so it can skip
         # nodes that just dropped from Good to NoResponse.
         self.shared_storage_monitor = SharedStorageMonitor(hb_history=self._hbHistory)
+        self.stale_node_monitor = StaleNodeMonitor(self._config)
         #self._logger.info("Using {} as my name".format(self.myName))
 
     def __del__(self):
@@ -45,6 +47,7 @@ class NodeMonitor:
         self._agentComm.start()
         self._hb.start()
         self.shared_storage_monitor.start()
+        self.stale_node_monitor.start()
         self._die = False
         self._runner = threading.Thread(
             target=self.monitor, name='NodeMonitor'
@@ -58,6 +61,7 @@ class NodeMonitor:
             self._hb.stop()
         self._runner.join()
         self.shared_storage_monitor.stop()
+        self.stale_node_monitor.stop()
 
     def _removeRemovedNodes(self, desiredNodes):
         self._hbHistory.keepOnlyTheseNodes(desiredNodes)

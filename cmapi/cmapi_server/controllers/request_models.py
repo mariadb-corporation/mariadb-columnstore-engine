@@ -39,6 +39,8 @@ class FullConfigPutRequestModel(BaseFullStatefulConfigPutRequestModel):
     mcs_config_filename: Optional[str] = DEFAULT_MCS_CONF_PATH
     sm_config_filename: Optional[str] = DEFAULT_SM_CONF_PATH
     secrets: Optional[dict] = None
+    # apply the config even if it is older than the local one
+    force: bool = False
 
 
 def get_discriminator_value(data: dict) -> str:
