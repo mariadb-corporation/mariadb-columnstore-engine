@@ -1,5 +1,3 @@
-set(DEFAULT_USER "mysql")
-set(DEFAULT_GROUP "mysql")
 set(CORE_DUMPS "0")
 option(WITH_COREDUMPS "dump cores" OFF)
 
@@ -159,7 +157,6 @@ configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/mcs-stop-controllernode.sh" @ONLY
 )
 
-set(SHMEM_FILE_GLOB "MCS-shm-")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/mcs-loadbrm.py.in" "${CMAKE_CURRENT_SOURCE_DIR}/mcs-loadbrm.py" @ONLY)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/mcs-savebrm.py.in" "${CMAKE_CURRENT_SOURCE_DIR}/mcs-savebrm.py" @ONLY)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/mcs-savebrm.py.in" "${CMAKE_CURRENT_SOURCE_DIR}/mcssavebrm.py" @ONLY)
