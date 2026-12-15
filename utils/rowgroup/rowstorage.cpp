@@ -1057,7 +1057,7 @@ class RowGroupStorage
 
     if (UNLIKELY(need_new))
     {
-      auto curRG = fAllocator ? std::allocate_unique<>(*fRowGroupOut, fMaxRows, *fAllocator) : std::make_unique<RGData>(*fRowGroupOut, fMaxRows);
+      auto curRG = fAllocator ? std::make_unique<RGData>(*fRowGroupOut, fMaxRows, *fAllocator) : std::make_unique<RGData>(*fRowGroupOut, fMaxRows);
       fRowGroupOut->setData(curRG.get());
       fRowGroupOut->resetRowGroup(0);
 
@@ -1198,7 +1198,7 @@ class RowGroupStorage
     fRGDatas.clear();
 
     // we need at least one RGData so create it right now
-    auto* curRG = fAllocator ? new GRData(*fRowGroupOut, fMaxRows, *fAllocator) : new RGData(*fRowGroupOut, fMaxRows);
+    auto* curRG = fAllocator ? new RGData(*fRowGroupOut, fMaxRows, *fAllocator) : new RGData(*fRowGroupOut, fMaxRows);
     fRowGroupOut->setData(curRG);
     fRowGroupOut->resetRowGroup(0);
     fRGDatas.emplace_back(curRG);
