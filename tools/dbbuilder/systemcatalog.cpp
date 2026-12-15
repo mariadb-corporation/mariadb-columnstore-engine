@@ -713,10 +713,15 @@ SystemCatalog::UpgradeState SystemCatalog::checkUpgradeCandidate(int oid, int re
     return UpgradeState::Leftover;
   }
 
+  // TEMPORARY quick fix: published extents without a segment file used to be left
+  // alone (Inconsistent), which kept the syscat broken for good (PrimProc CAL0053 on
+  // OID 1043 after an upgrade). With no file there is no catalog data to lose, so
+  // treat it as a leftover: remove the extents and refill. Revisit: a file that is
+  // only unreachable (StorageManager outage) would be dropped as well.
   if (!fileExists)
   {
-    detail = prefix + "published extents but no segment file:" + describeExtents(extents);
-    return UpgradeState::Inconsistent;
+    detail = prefix + "published extents but no segment file, treated as a leftover:" + describeExtents(extents);
+    return UpgradeState::Leftover;
   }
 
   // The upgrade copies the reference column's extent layout, and every later
