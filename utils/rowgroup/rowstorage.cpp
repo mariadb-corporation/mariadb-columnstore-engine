@@ -324,6 +324,8 @@ class MemManager
     releaseImpl(amount);
   }
 
+  bool memOverflow() { return memOverflowImpl(); }
+
   ssize_t getUsed() const
   {
     return fMemUsed;
@@ -367,6 +369,7 @@ class MemManager
   {
     fMemUsed -= amount;
   }
+  virtual bool memOverflowImpl() { return false; }
   ssize_t fMemUsed{0};
 };
 
@@ -415,6 +418,9 @@ class RMMemManager : public MemManager
   }
 
  protected:
+  bool memOverflowImpl() final {
+    return fRm->availableMemory(fSessLimit);
+  }
   bool acquireImpl(ssize_t amount) final
   {
     if (amount)
@@ -645,14 +651,12 @@ class RowGroupStorage
 
     fDumper.reset(new Dumper(fCompressor));
 
-    auto* curRG = new RGData(*fRowGroupOut, fMaxRows);
+    auto* curRG = fAllocator ? new RGData(*fRowGroupOut, fMaxRows, *fAllocator) : new RGData(*fRowGroupOut, fMaxRows);
     fRowGroupOut->setData(curRG);
     fRowGroupOut->resetRowGroup(0);
     fRGDatas.emplace_back(curRG);
     fCurRgid = fRGDatas.size() - 1;
     fLRU->add(fCurRgid);
-    auto sz = observeRGDataSize();
-    fMM->acquire(sz);
   }
 
   ~RowGroupStorage() = default;
@@ -727,16 +731,14 @@ class RowGroupStorage
       if (fRGDatas[rgid])
       {
         fRowGroupOut->setData(fRGDatas[rgid].get());
-        // An implicit s2u type cast.
-        int64_t memSz = observeRGDataSize();
-        if (!fMM->acquire(memSz))
+        if (fMM->isStrict() && fMM->memOverflow())
         {
           throw logging::IDBExcept(
               logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
               logging::ERR_AGGREGATION_TOO_BIG);
         }
 
-        if (fUseDisk && fMM->getFree() < memSz * 2)
+        if (fUseDisk && fMM->memOverflow())
         {
           saveRG(rgid);
           fRGDatas[rgid].reset();
@@ -791,7 +793,6 @@ class RowGroupStorage
   {
     if (UNLIKELY(fRGDatas.empty()))
     {
-      fMM->release();
       return false;
     }
 
@@ -867,7 +868,6 @@ class RowGroupStorage
       int64_t memSz = observeRGDataSize();
 
       // Release the memory used by the current rgdata from this MemoryManager.
-      fMM->release(memSz);
       unlink(makeRGFilename(rgid).c_str());
 
       // to periodically clean up freed memory so it can be used by other threads.
@@ -894,7 +894,6 @@ class RowGroupStorage
       fRGDatas.pop_back();
 
       fRowGroupOut->setData(rgdata.get());
-      fMM->release(observeRGDataSize());
       fLRU->remove(rgid);
       if (fRowGroupOut->getRowCount() == 0)
         continue;
@@ -1058,13 +1057,11 @@ class RowGroupStorage
 
     if (UNLIKELY(need_new))
     {
-      auto prevSz = fRGDatas[fCurRgid] ? observeRGDataSize() : getMaxRGDataSize();;
-
-      auto curRG = std::make_unique<RGData>(*fRowGroupOut, fMaxRows);
+      auto curRG = fAllocator ? std::allocate_unique<>(*fRowGroupOut, fMaxRows, *fAllocator) : std::make_unique<RGData>(*fRowGroupOut, fMaxRows);
       fRowGroupOut->setData(curRG.get());
       fRowGroupOut->resetRowGroup(0);
 
-      if (!fMM->acquire(prevSz))
+      if (fMM->isStrict() && fMM->memOverflow())
       {
         throw logging::IDBExcept(
             logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
@@ -1198,16 +1195,14 @@ class RowGroupStorage
   {
     dumpAll();
     fLRU->clear();
-    fMM->release();
     fRGDatas.clear();
 
     // we need at least one RGData so create it right now
-    auto* curRG = new RGData(*fRowGroupOut, fMaxRows);
+    auto* curRG = fAllocator ? new GRData(*fRowGroupOut, fMaxRows, *fAllocator) : new RGData(*fRowGroupOut, fMaxRows);
     fRowGroupOut->setData(curRG);
     fRowGroupOut->resetRowGroup(0);
     fRGDatas.emplace_back(curRG);
-    auto memSz = observeRGDataSize();
-    if (!fMM->acquire(memSz))
+    if (fMM->isStrict() && fMM->memOverflow())
     {
       throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
                                logging::ERR_AGGREGATION_TOO_BIG);
@@ -1371,7 +1366,6 @@ class RowGroupStorage
   {
     if (UNLIKELY(fRGDatas.empty()))
     {
-      fMM->release();
       return false;
     }
     while (!fRGDatas.empty())
@@ -1597,9 +1591,6 @@ class RowGroupStorage
   RGDataSizeType fMaxRGDataSize{0};
   DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
   std::optional<allocators::CountingAllocator<RGDataBufType>> fAllocator{};
-  RGDataSizeType fMaxRGDataSize{0};
-  DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
-  std::optional<allocators::CountingAllocator<RGDataBufType>> fAllocator{};
 };
 
 /** @brief Internal data for the hashmap */
@@ -1673,7 +1664,6 @@ class RowPosHashStorage
   /*** @brief Unregister used memory */
   void releaseMemory()
   {
-    fMM->release();
   }
 
   /***
@@ -1724,7 +1714,6 @@ class RowPosHashStorage
     dump();
     ++fGeneration;
     fPosHashes.clear();
-    fMM->release();
   }
 
   void dump()
@@ -2201,8 +2190,6 @@ void RowAggStorage::freeData()
     data->fHashes.reset();
     if (data->fInfo)
     {
-      const size_t memSz = calcSizeWithBuffer(data->fMask + 1);
-      fMM->release(memSz);
       data->fInfo.reset();
     }
   }
@@ -2302,7 +2289,6 @@ void RowAggStorage::rehashPowerOfTwo(size_t elems)
   const size_t oldSz = calcSizeWithBuffer(fCurData->fMask + 1);
   auto oldInfo = std::move(fCurData->fInfo);
   auto oldHashes = std::move(fCurData->fHashes);
-  fMM->release(calcBytes(oldSz));
 
   initData(elems, oldHashes.get());
   oldHashes->releaseMemory();
@@ -2426,7 +2412,6 @@ void RowAggStorage::startNewGeneration()
     ++fLog->fGenerations;
     noteSpill();
   }
-  fMM->release();
   // reinitialize internal structures
   fCurData->fInfo.reset();
   fCurData->fSize = 0;

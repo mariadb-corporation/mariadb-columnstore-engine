@@ -431,9 +431,6 @@ class RowAggStorage
   DiskAggLogPtr fLog;
   bool fSpilled{false};
   std::optional<allocators::CountingAllocator<RGDataBufType>> allocator{};
-  DiskAggLogPtr fLog;
-  bool fSpilled{false};
-  std::optional<allocators::CountingAllocator<RGDataBufType>> allocator{};
 };
 
 }  // namespace rowgroup

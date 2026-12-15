@@ -504,6 +504,28 @@ RGData::RGData(const RowGroup& rg, uint32_t rowCount)
   rowSize = rg.getRowSize();
 }
 
+RGData::RGData(const RowGroup& rg, uint32_t rowCount, allocators::CountingAllocator<RGDataBufType>& _alloc)
+{
+  alloc = _alloc;
+  RGDataSizeType s = rg.getDataSize(rowCount);
+  rowData = boost::allocate_shared<RGDataBufType>(alloc.value(), s);
+
+  if (rg.usesStringTable() && rowCount > 0)
+  {
+    strings.reset(new StringStore(*alloc));
+    strings->useOnlyLongStrings(rg.usesOnlyLongString());
+  }
+
+  if (rg.usesAggregateDataStore())
+  {
+    aggregateDataStore.reset(new AggregateDataStore(rg.getGroupConcats()));
+  }
+
+  userDataStore.reset();
+  columnCount = rg.getColumnCount();
+  rowSize = rg.getRowSize();
+}
+
 RGData::RGData(const RowGroup& rg) : RGData(rg, rgCommonSize)
 {
 }
