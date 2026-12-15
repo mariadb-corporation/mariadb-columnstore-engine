@@ -865,7 +865,6 @@ class RowGroupStorage
       // set RGData with number of not finalized rows which have been compacted at front of RGData
       fRowGroupOut->setData(rgdata.get());
       fRowGroupOut->setRowCount(pos);
-      int64_t memSz = observeRGDataSize();
 
       // Release the memory used by the current rgdata from this MemoryManager.
       unlink(makeRGFilename(rgid).c_str());
