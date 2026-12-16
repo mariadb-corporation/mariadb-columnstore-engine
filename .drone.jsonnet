@@ -312,22 +312,18 @@ local Pipeline(branch, platform, event, arch="amd64", server="10.6-enterprise", 
     ],
     [if (std.member(ignoreFailureStepList, "upgrade")) then "failure"]: "ignore",
   },
-  upgradelog:: {
-    name: "upgradelog",
-    depends_on: std.map(function(p) "upgrade-test from " + p, mdb_server_versions),
+  upgradelog(version):: {
+    name: "upgradelog-" + version,
+    depends_on: ["upgrade-test from " + version],
     image: "docker:28.2.2",
     volumes: [pipeline._volumes.docker, pipeline._volumes.mdb],
-    commands:
-      ["echo"] +
-      std.map(
-        function(ver)
-          reportTestStage(
-            getContainerName("upgrade") + ver,
-            result,
-            "upgrade_" + ver
-          ),
-        mdb_server_versions
+    commands: [
+      reportTestStage(
+        getContainerName("upgrade") + version,
+        result,
+        "upgrade_" + version
       ),
+    ],
     when: {
       status: ["success", "failure"],
     },
@@ -572,9 +568,24 @@ local Pipeline(branch, platform, event, arch="amd64", server="10.6-enterprise", 
     [pipeline.regression(regression_tests[i], if (i == 0) then first_depends_on else [regression_tests[i - 1]]) for i in indexes(regression_tests)] +
     [pipeline.regressionlog] +
     [pipeline.publish("regressionlog")],
-  local upgrade_steps =
-    [pipeline.upgrade(mdb_server_versions[i]) for i in indexes(mdb_server_versions)] +
-    (if (std.length(mdb_server_versions) == 0) then [] else [pipeline.upgradelog] + [pipeline.publish("upgradelog")]),
+
+  local upgrade_steps = std.flattenArrays([
+    local v = mdb_server_versions[i];
+    local upgrade = pipeline.upgrade(v) + (
+        if i == 0 then {}
+        else { depends_on: ["publish-upgradelog-" + mdb_server_versions[i - 1]] }
+    );
+    local upgradelog = pipeline.upgradelog(v) + {
+        when: { status: ["success", "failure"] },
+    };
+    local publish = pipeline.publish("upgradelog") + {
+        name: "publish-upgradelog-" + v,
+        depends_on: [upgradelog.name],
+        when: { status: ["success", "failure"] },
+    };
+    [upgrade, upgradelog, publish]
+    for i in std.range(0, std.length(mdb_server_versions) - 1)
+  ]),
   local publish_latest_steps(anchor) =
     if (event == "cron") then [pipeline.publish(anchor + " latest", "latest")] else [],
 
