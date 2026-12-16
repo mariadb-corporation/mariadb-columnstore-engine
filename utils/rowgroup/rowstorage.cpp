@@ -326,6 +326,8 @@ class MemManager
 
   bool memOverflow() { return memOverflowImpl(); }
 
+  bool strictMemOverflow() { return isStrict() && memOverflow(); }
+
   ssize_t getUsed() const
   {
     return fMemUsed;
@@ -731,7 +733,7 @@ class RowGroupStorage
       if (fRGDatas[rgid])
       {
         fRowGroupOut->setData(fRGDatas[rgid].get());
-        if (fMM->isStrict() && fMM->memOverflow())
+        if (fMM->strictMemOverflow())
         {
           throw logging::IDBExcept(
               logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
@@ -1060,7 +1062,7 @@ class RowGroupStorage
       fRowGroupOut->setData(curRG.get());
       fRowGroupOut->resetRowGroup(0);
 
-      if (fMM->isStrict() && fMM->memOverflow())
+      if (fMM->strictMemOverflow())
       {
         throw logging::IDBExcept(
             logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
@@ -1201,7 +1203,7 @@ class RowGroupStorage
     fRowGroupOut->setData(curRG);
     fRowGroupOut->resetRowGroup(0);
     fRGDatas.emplace_back(curRG);
-    if (fMM->isStrict() && fMM->memOverflow())
+    if (fMM->strictMemOverflow())
     {
       throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
                                logging::ERR_AGGREGATION_TOO_BIG);
@@ -1487,7 +1489,7 @@ class RowGroupStorage
     assert(bs.length() == 0);
 
     fRowGroupOut->setData(rgdata.get());
-    if (fMM->memOverflow())
+    if (fMM->strictMemOverflow())
     {
       throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
                                logging::ERR_AGGREGATION_TOO_BIG);
