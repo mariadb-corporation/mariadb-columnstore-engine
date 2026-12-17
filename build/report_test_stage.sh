@@ -87,9 +87,9 @@ if [[ "${CONTAINER_NAME}" == *smoke* ]] || [[ "${CONTAINER_NAME}" == *mtr* ]] ||
 elif [[ "${CONTAINER_NAME}" == *upgrade* ]]; then
     upgrade_dest="/drone/src/${RESULT}/${CONTAINER_NAME}"
     mkdir -p "${upgrade_dest}/mariadb"
-    docker cp "${CONTAINER_NAME}:/var/log/mariadb/." "${upgrade_dest}/mariadb/" || echo "missing /var/log/mariadb"
-    docker cp "${CONTAINER_NAME}:/var/log/syslog" "${upgrade_dest}/" || echo "missing syslog"
-    docker cp "${CONTAINER_NAME}:/var/log/messages" "${upgrade_dest}/" || echo "missing messages"
+    docker cp "${CONTAINER_NAME}:/var/log/mariadb/." "${upgrade_dest}/mariadb/" 2>/dev/null || echo "missing /var/log/mariadb"
+    docker cp "${CONTAINER_NAME}:/var/log/syslog" "${upgrade_dest}/" 2>/dev/null || echo "missing syslog"
+    docker cp "${CONTAINER_NAME}:/var/log/messages" "${upgrade_dest}/" 2>/dev/null || echo "missing messages"
 
 elif [[ "${CONTAINER_NAME}" == *regression* ]]; then
     echo "---------- start columnstore regression short report ----------"
