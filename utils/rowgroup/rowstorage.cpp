@@ -421,7 +421,7 @@ class RMMemManager : public MemManager
 
  protected:
   bool memOverflowImpl() final {
-    return fRm->availableMemory(fSessLimit);
+    return fRm->availableMemory(fSessLimit) <= 0;
   }
   bool acquireImpl(ssize_t amount) final
   {
