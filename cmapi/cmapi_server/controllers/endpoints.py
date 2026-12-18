@@ -72,6 +72,7 @@ from cmapi_server.managers.application import (
 )
 from cmapi_server.managers.backup_restore import PreUpgradeBackupRestoreManager
 from cmapi_server.managers.process import MCSProcessManager, MDBProcessManager
+from cmapi_server.managers.replication import ReplicationManager
 from cmapi_server.managers.transaction import TransactionManager
 from cmapi_server.managers.upgrade.packages import PackagesManager
 from cmapi_server.managers.upgrade.repo import MariaDBESRepoManager
@@ -2029,6 +2030,24 @@ class NodeController:
         except CMAPIBasicError as err:
             raise_422_error(module_logger, func_name, err.message)
         response = {'timestamp': str(datetime.now())}
+        module_logger.debug(f'{func_name} returns {str(response)}')
+        return response
+
+    @cherrypy.tools.timeit()
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.validate_api_key()  # pylint: disable=no-member
+    def replica_status(self):
+        """Handler for /node/replica-status (GET) endpoint.
+
+        Returns MariaDB replication status of this node, checked locally.
+        """
+        func_name = 'get_replica_status'
+        log_begin(module_logger, func_name)
+        try:
+            status = ReplicationManager.get_replica_status()
+        except CMAPIBasicError as err:
+            raise_422_error(module_logger, func_name, err.message)
+        response = {'timestamp': str(datetime.now()), **status}
         module_logger.debug(f'{func_name} returns {str(response)}')
         return response
 
