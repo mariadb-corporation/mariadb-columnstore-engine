@@ -96,10 +96,15 @@ class TxnBackgroundThread(plugins.SimplePlugin):
 class FailoverBackgroundThread(plugins.SimplePlugin):
     """CherryPy plugin to start the thread for failover monitoring."""
 
-    def __init__(self, bus, turned_on):
+    def __init__(
+        self, bus, turned_on, check_node_health=True, txn_open=None
+    ):
         super().__init__(bus)
         sampling_interval = Config().getFailoverTimeoutSeconds()
-        self.node_monitor = NodeMonitor(agent=FailoverAgent(), samplingInterval=sampling_interval)
+        self.node_monitor = NodeMonitor(
+            agent=FailoverAgent(), samplingInterval=sampling_interval,
+            check_node_health=check_node_health, txn_open=txn_open
+        )
         self.running = False
         self.turned_on = turned_on
         if self.turned_on:
@@ -191,10 +196,20 @@ if __name__ == '__main__':
     turn_on_failover = cfg_parser.getboolean(
         'application', 'auto_failover', fallback=True
     )
+    # Fail over a node whose MCS processes are down while its CMAPI is still
+    # alive. ON by default, set failover_health_check = false to disable.
+    check_node_health = cfg_parser.getboolean(
+        'application', 'failover_health_check', fallback=True
+    )
     TxnBackgroundThread(cherrypy.engine, app).subscribe()
     # subscribe FailoverBackgroundThread plugin code to bus channels
     # code below not starting "real" failover background thread
-    FailoverBackgroundThread(cherrypy.engine, turn_on_failover).subscribe()
+    FailoverBackgroundThread(
+        cherrypy.engine, turn_on_failover, check_node_health,
+        txn_open=lambda: bool(
+            (app.config.get('txn') or {}).get('manager_address')
+        )
+    ).subscribe()
     cherrypy.engine.certificate_monitor = plugins.BackgroundTask(
         3600, CertificateManager.renew_certificate
     )

@@ -6,6 +6,7 @@ from .heartbeater import HeartBeater
 from .config import Config
 from .heartbeat_history import HBHistory
 from .agent_comm import AgentComm
+from .node_health import NodeHealth
 from .shared_storage_monitor import SharedStorageMonitor
 
 from cmapi_server.managers.application import AppStatefulConfig
@@ -15,7 +16,7 @@ class NodeMonitor:
 
     def __init__(
         self, agent=None, config=None, samplingInterval=30,
-        flakyNodeThreshold=0.5
+        flakyNodeThreshold=0.5, check_node_health=True, txn_open=None
     ):
         self._agentComm = AgentComm(agent)
         self._die = False
@@ -28,7 +29,18 @@ class NodeMonitor:
             self._config = config
         else:
             self._config = Config()
-        self._hb = HeartBeater(self._config, self._hbHistory)
+        # When enabled, this node doesn't answer heartbeats while its MCS
+        # processes are down, so the other nodes fail it over.
+        self._node_health = (
+            NodeHealth(self._config, txn_open=txn_open)
+            if check_node_health else None
+        )
+        self._hb = HeartBeater(
+            self._config, self._hbHistory,
+            health_check=(
+                self._node_health.is_healthy if self._node_health else None
+            )
+        )
         self.samplingInterval = samplingInterval
         # not used yet, KI-V-SS for V1 [old comment from Patrick]
         self.flakyNodeThreshold = flakyNodeThreshold
