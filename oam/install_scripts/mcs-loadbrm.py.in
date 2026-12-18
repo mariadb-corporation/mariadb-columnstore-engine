@@ -492,7 +492,9 @@ if __name__ == '__main__':
                 USER
             )
         else:
-            cmd = '{} {}{}'.format(
+            # Without systemd (container) everything runs as root, so
+            # load_brm must not insist on DEFAULT_USER.
+            cmd = '{} --no-check-user {}{}'.format(
                 LOADBRM, dbrmroot,
                 brm_saves_current.decode('utf-8').replace('BRM_saves', '')
             )
