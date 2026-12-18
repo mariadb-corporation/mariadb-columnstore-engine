@@ -3235,24 +3235,28 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
                    thd->variables.time_zone->get_name()->ptr() + " -E " + escapechar + ci->enclosed_by + " ";
       }
 
-      aCmdLine = aCmdLine + table->s->db.str + " " + table->s->table_name.str;
-
       std::istringstream ss(aCmdLine);
       std::string arg;
-      std::vector<std::string> v2(20, "");
+      std::vector<std::string> v2;
       unsigned int i = 0;
 
       while (ss >> arg)
       {
-        v2[i++] = arg;
+        v2.push_back(arg);
       }
 
-      for (unsigned int j = 0; j < i; ++j)
+      // also directly push two positional arguments (schema name and table
+      // name) that may contain spaces in them.
+      v2.push_back(table->s->db.str);
+      v2.push_back(table->s->table_name.str);
+
+
+      for (unsigned int j = 0; j < v2.size(); ++j)
       {
         Cmds.push_back(const_cast<char*>(v2[j].c_str()));
       }
 
-      Cmds.push_back(0);  // null terminate
+      Cmds.push_back(nullptr);  // null terminate
 
       long maxFD = -1;
       maxFD = sysconf(_SC_OPEN_MAX);
