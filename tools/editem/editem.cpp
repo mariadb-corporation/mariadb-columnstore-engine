@@ -41,6 +41,10 @@ using namespace BRM;
 using namespace config;
 
 #include "dataconvert.h"
+#include "processuser.h"
+
+#include <boost/program_options.hpp>
+namespace po = boost::program_options;
 using namespace dataconvert;
 
 #include "mcs_decimal.h"
@@ -108,6 +112,45 @@ struct SortExtentsByDBRootFirst
 };
 
 //------------------------------------------------------------------------------
+// Describes the command line options
+//------------------------------------------------------------------------------
+const po::options_description& options()
+{
+  static const po::options_description desc = []
+  {
+    po::options_description d("Options");
+    d.add_options()
+      ("help,h", "display this help text")
+      ("oid,o", po::value<string>()->value_name("oid"), "display extent map for oid")
+      ("sort,S", po::value<string>()->value_name("opt"),
+       "sort order for -o (1-partition, dbroot, seg#, fbo; 2-dbroot, partition, seg#, fbo; default is unsorted)")
+      ("dump,d", "dump the entire extent map")
+      ("clear-minmax,c", po::value<string>()->value_name("oid"), "clear the min/max vals for oid")
+      ("clear-all-minmax,C", "clear all min/max vals")
+      ("dates,t", "display min/max values as dates")
+      ("timestamps,s", "display min/max values as timestamps")
+      ("chars,a", "display min/max values as char strings")
+      ("unsigned,u", "display min/max values as unsigned integers")
+      ("extend,x", "create/extend one or more oids")
+      ("delete,e", po::value<string>()->value_name("oid"), "delete oid")
+      ("rollback,r", po::value<string>()->value_name("oid"), "rollback or delete extents")
+      ("force,f", "force the operation")
+      ("verbose,v", "display verbose output")
+      ("hwm,w", po::value<string>()->value_name("oid"), "edit HWM for an oid")
+      ("free-list,l", "dump the free list")
+      ("lbid,b", po::value<string>()->value_name("lbid"), "display info about lbid")
+      ("import,i", "format the output for import (implies -dm)")
+      ("minmax,m", "display actual min/max values")
+      ("dbroot,p", po::value<string>()->value_name("dbr"), "delete all extents on dbroot dbr")
+      ("zap,z", po::value<std::vector<string>>()->zero_tokens(), "zap the extent map (needs -z twice)");
+    utils::addNoCheckUserOption(d);
+    return d;
+  }();
+
+  return desc;
+}
+
+//------------------------------------------------------------------------------
 // Describes program usage to the user
 //------------------------------------------------------------------------------
 void usage(const string& pname)
@@ -117,28 +160,8 @@ void usage(const string& pname)
           "[-w oid]|[-l]|[-b lbid][-C][-p dbr]"
        << endl
        << "   examins/modifies the extent map." << endl
-       << "   -h     \tdisplay this help text" << endl
-       << "   -o oid \tdisplay extent map for oid" << endl
-       << "   -S opt \tSort order for -o (1-partition, dbroot, seg#, fbo;" << endl
-       << "          \t                   2-dbroot, partition, seg#, fbo;" << endl
-       << "          \t                   default is unsorted)" << endl
-       << "   -d     \tdump the entire extent map" << endl
-       << "   -c oid \tclear the min/max vals for oid" << endl
-       << "   -C     \tclear all min/max vals" << endl
-       << "   -t     \tdisplay min/max values as dates" << endl
-       << "   -s     \tdisplay min/max values as timestamps" << endl
-       << "   -a     \tdisplay min/max values as char strings" << endl
-       << "   -u     \tdisplay min/max values as unsigned integers" << endl
-       << "   -x     \tcreate/extend one or more oids" << endl
-       << "   -e oid \tdelete oid" << endl
-       << "   -r oid \trollback or delete extents" << endl
-       << "   -v     \tdisplay verbose output" << endl
-       << "   -w oid \tedit HWM for an oid" << endl
-       << "   -l     \tdump the free list" << endl
-       << "   -b lbid\tdisplay info about lbid" << endl
-       << "   -i     \tformat the output for import (implies -dm)" << endl
-       << "   -m     \tdisplay actual min/max values" << endl
-       << "   -p dbr \tdelete all extents on dbroot dbr" << endl;
+       << endl
+       << options() << endl;
 }
 
 //------------------------------------------------------------------------------
@@ -825,10 +848,8 @@ int deleteAllOnDBRoot(uint16_t dbroot)
 //------------------------------------------------------------------------------
 int main(int argc, char** argv)
 {
-  int c;
   pname = argv[0];
   bool dflg = false;
-  int zflg = 0;
   bool cflg = false;
   bool Cflg = false;
   OID_t oid = 0;
@@ -845,81 +866,76 @@ int main(int argc, char** argv)
   uint16_t dbroot = 0;
   unsigned int sortOrder = 0;  // value of 0 means no sorting
 
-  opterr = 0;
+  po::variables_map vm;
+  int zflg = 0;
 
-  while ((c = getopt(argc, argv, "dzCc:o:tsxue:r:fvhw:lb:aimp:S:")) != EOF)
-    switch (c)
-    {
-      case 'd': dflg = true; break;
+  try
+  {
+    const auto parsed = po::command_line_parser(argc, argv).options(options()).run();
+    po::store(parsed, vm);
+    po::notify(vm);
 
-      case 'z': zflg++; break;
+    // A flag that has to be given twice: the variables_map only says it was given
+    for (const auto& opt : parsed.options)
+      if (opt.string_key == "zap")
+        ++zflg;
+  }
+  catch (po::error& e)
+  {
+    cerr << pname << ": " << e.what() << endl;
+    usage(pname);
+    return 1;
+  }
 
-      case 'C': Cflg = true; break;
+  if (vm.count("help"))
+  {
+    usage(pname);
+    return 0;
+  }
 
-      case 'c':
-        cflg = true;
-        oid = (OID_t)strtoul(optarg, 0, 0);
-        break;
+  utils::requireDefaultUser(vm.count("no-check-user"), argv[0]);
 
-      case 'o':
-        oflg = true;
-        oid = (OID_t)strtoul(optarg, 0, 0);
-        break;
+  // strtoul/strtoull with base 0, as getopt's callers always did: 0x... is hex
+  auto number = [&vm](const char* name) -> unsigned long long
+  { return strtoull(vm[name].as<string>().c_str(), 0, 0); };
 
-      case 't': tflg = true; break;
+  dflg = vm.count("dump");
+  Cflg = vm.count("clear-all-minmax");
+  tflg = vm.count("dates");
+  uflg = vm.count("unsigned");
+  sflg = vm.count("timestamps");
+  xflg = vm.count("extend");
+  fflg = vm.count("force");
+  vflg = vm.count("verbose");
+  lflg = vm.count("free-list");
+  aflg = vm.count("chars");
+  iflg = vm.count("import");
+  mflg = vm.count("minmax");
 
-      case 'u': uflg = true; break;
+  // At most one of these is allowed below, so which one sets oid does not matter.
+  if ((cflg = vm.count("clear-minmax")))
+    oid = (OID_t)number("clear-minmax");
 
-      case 's': sflg = true; break;
+  if ((oflg = vm.count("oid")))
+    oid = (OID_t)number("oid");
 
-      case 'x': xflg = true; break;
+  if ((eflg = vm.count("delete")))
+    oid = (OID_t)number("delete");
 
-      case 'e':
-        eflg = true;
-        oid = (OID_t)strtoul(optarg, 0, 0);
-        break;
+  if ((rflg = vm.count("rollback")))
+    oid = (OID_t)number("rollback");
 
-      case 'r':
-        rflg = true;
-        oid = (OID_t)strtoul(optarg, 0, 0);
-        break;
+  if ((wflg = vm.count("hwm")))
+    oid = (OID_t)number("hwm");
 
-      case 'f': fflg = true; break;
+  if ((bflg = vm.count("lbid")))
+    lbid = (LBID_t)number("lbid");
 
-      case 'v': vflg = true; break;
+  if ((pflg = vm.count("dbroot")))
+    dbroot = (uint16_t)number("dbroot");
 
-      case 'w':
-        wflg = true;
-        oid = (OID_t)strtoul(optarg, 0, 0);
-        break;
-
-      case 'l': lflg = true; break;
-
-      case 'b':
-        bflg = true;
-        lbid = (LBID_t)strtoull(optarg, 0, 0);
-        break;
-
-      case 'a': aflg = true; break;
-
-      case 'i': iflg = true; break;
-
-      case 'm': mflg = true; break;
-
-      case 'p':
-        pflg = true;
-        dbroot = (uint16_t)strtoul(optarg, 0, 0);
-        break;
-
-      case 'S': sortOrder = strtoul(optarg, 0, 0); break;
-
-      case 'h':
-      case '?':
-      default:
-        usage(pname);
-        return (c == 'h' ? 0 : 1);
-        break;
-    }
+  if (vm.count("sort"))
+    sortOrder = (unsigned int)number("sort");
 
   (void)Config::makeConfig();
 
