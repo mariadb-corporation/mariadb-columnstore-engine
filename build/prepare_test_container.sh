@@ -78,7 +78,7 @@ start_container() {
     elif [[ "$CONTAINER_NAME" == *cmapi* ]]; then
         docker_run_args+=(--env PYTHONPATH="${PYTHONPATH}")
     elif [[ "$CONTAINER_NAME" == *upgrade* ]]; then
-        docker_run_args+=(--env UCF_FORCE_CONFNEW=1 --volume /sys/fs/cgroup:/sys/fs/cgroup)
+        docker_run_args+=(--shm-size=128m --env UCF_FORCE_CONFNEW=1 --volume /sys/fs/cgroup:/sys/fs/cgroup)
     elif [[ "$CONTAINER_NAME" == *regression* ]]; then
         # Mount volume to write memory logs outside of container
         REGRESSION_RESULTS_DIR="${SCRIPT_LOCATION}/regression-results"
