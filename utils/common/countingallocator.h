@@ -41,7 +41,7 @@ namespace allocators
 
 const constexpr int64_t MemoryLimitLowerBound = 500 * 1024 * 1024;
 // Higher values demonstrate slower response to memory limit violations.
-const constexpr int64_t CheckPointStepSize = 100 * 1024;
+const constexpr int64_t CheckPointStepSize = 1024;
 
 enum class AllocMode
 {
