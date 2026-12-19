@@ -149,7 +149,9 @@ class FailoverAgent(AgentBase):
                 time.sleep(1)
             count += 1
         logger.info(f'FA.startTransaction(): started transaction {txn_id}')
-        self._evicted_nodes[txn_id] = list(remove_nodes)
+        # a node runs one transaction at a time, so anything left from an
+        # earlier one that was never committed or rolled back is stale
+        self._evicted_nodes = {txn_id: list(remove_nodes)}
         return (txn_id, nodes)
 
 

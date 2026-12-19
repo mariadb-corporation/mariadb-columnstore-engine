@@ -117,6 +117,38 @@ class StaleNodeMonitorTestCase(unittest.TestCase):
             self.assertFalse(self.monitor.check())
         self.mocks['manager'].stop_node.assert_not_called()
 
+    def test_newest_config_with_this_node_in_it_wins_over_an_older_one(self):
+        # one peer still has the config that dropped this node, another one
+        # already has the node back in a newer config
+        self.peer_xml = {
+            PEERS[0]: self.removed_from_cluster(),
+            PEERS[1]: make_config(8, 2, [ME, *PEERS]),
+        }
+        for _ in range(3):
+            self.assertFalse(self.monitor.check())
+        self.mocks['manager'].stop_node.assert_not_called()
+        self.node_config.apply_config.assert_not_called()
+
+    def test_peer_order_does_not_matter_for_the_newest_config(self):
+        self.peer_xml = {
+            PEERS[0]: make_config(8, 2, [ME, *PEERS]),
+            PEERS[1]: self.removed_from_cluster(),
+        }
+        for _ in range(3):
+            self.assertFalse(self.monitor.check())
+        self.mocks['manager'].stop_node.assert_not_called()
+
+    def test_the_newest_config_is_the_one_that_gets_applied(self):
+        newest = make_config(9, 2, PEERS)
+        self.peer_xml = {
+            PEERS[0]: self.removed_from_cluster(), PEERS[1]: newest
+        }
+        self.monitor.check()
+        self.assertTrue(self.monitor.check())
+        self.assertEqual(
+            newest, self.node_config.apply_config.call_args.kwargs['xml_string']
+        )
+
     def test_older_config_without_this_node_is_ignored(self):
         older = make_config(3, 0, PEERS)
         self.peer_xml = {p: older for p in PEERS}

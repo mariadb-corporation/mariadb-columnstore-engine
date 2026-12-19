@@ -148,10 +148,19 @@ class FailoverAgentFencingTestCase(unittest.TestCase):
             (True, 1, ['10.0.0.1']), (True, 2, ['10.0.0.1'])
         ]
         agent = FailoverAgent()
-        first, nodes = agent.startTransaction(remove_nodes=['10.0.0.2'])
-        second, _ = agent.startTransaction(remove_nodes=['10.0.0.3'])
-        agent.commitTransaction(first, nodes)
-        self.fencing.fence_nodes.assert_called_once_with(['10.0.0.2'])
+        agent.startTransaction(remove_nodes=['10.0.0.2'])
+        second, nodes = agent.startTransaction(remove_nodes=['10.0.0.3'])
+        agent.commitTransaction(second, nodes)
+        self.fencing.fence_nodes.assert_called_once_with(['10.0.0.3'])
+
+    def test_abandoned_transaction_is_forgotten_by_the_next_one(self):
+        self.helpers.start_transaction.side_effect = [
+            (True, 1, ['10.0.0.1']), (True, 2, ['10.0.0.1'])
+        ]
+        agent = FailoverAgent()
+        agent.startTransaction(remove_nodes=['10.0.0.2'])
+        agent.startTransaction(remove_nodes=['10.0.0.3'])
+        self.assertEqual({2: ['10.0.0.3']}, agent._evicted_nodes)
 
     def test_nodes_are_fenced_only_once(self):
         agent = FailoverAgent()

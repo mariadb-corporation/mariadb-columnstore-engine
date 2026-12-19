@@ -109,6 +109,13 @@ class StaleNodeMonitor:
             'x-api-key': get_current_key(get_config_parser(CMAPI_CONF_PATH))
         }
 
+        # Look at every reachable peer first and only act on the newest
+        # config. One peer can still hold an older config that does not list
+        # this node while another one already has the node back in.
+        newest_version = local_version
+        newest_root = None
+        newest_xml = None
+        newest_peer = None
         for peer in desired:
             if peer == my_name:
                 continue
@@ -125,22 +132,29 @@ class StaleNodeMonitor:
             name = peer_root.find('./ClusterName')
             if name is None or name.text != cluster_name:
                 continue
-            if get_config_version(peer_root) <= local_version:
-                continue
-            if my_names.intersection(get_cluster_nodes(peer_root)):
-                # a newer config that still has this node in it
-                continue
-            self._hits += 1
-            self._logger.warning(
-                f'Node {peer} has a newer config that does not list this '
-                f'node ({self._hits}/{REQUIRED_CONSECUTIVE_HITS} checks).'
-            )
-            if self._hits >= REQUIRED_CONSECUTIVE_HITS:
-                self._fence_self(node_config, peer_xml)
-                self._hits = 0
-                return True
+            peer_version = get_config_version(peer_root)
+            if peer_version > newest_version:
+                newest_version = peer_version
+                newest_root = peer_root
+                newest_xml = peer_xml
+                newest_peer = peer
+
+        if newest_root is None or my_names.intersection(
+            get_cluster_nodes(newest_root)
+        ):
+            # nothing newer, or the newest config still has this node in it
+            self._hits = 0
             return False
-        self._hits = 0
+
+        self._hits += 1
+        self._logger.warning(
+            f'Node {newest_peer} has the newest config and it does not list '
+            f'this node ({self._hits}/{REQUIRED_CONSECUTIVE_HITS} checks).'
+        )
+        if self._hits >= REQUIRED_CONSECUTIVE_HITS:
+            self._fence_self(node_config, newest_xml)
+            self._hits = 0
+            return True
         return False
 
     def _fence_self(self, node_config: NodeConfig, new_config: str) -> None:
