@@ -44,6 +44,7 @@ from cmapi_server.constants import (
     PkgType,
     get_pkg_type,
 )
+from cmapi_server.config_version import get_stale_config_reason
 from cmapi_server.controllers.api_clients import NodeControllerClient
 from cmapi_server import helpers
 from cmapi_server.controllers.error import APIError
@@ -475,6 +476,33 @@ class ConfigController:
                 module_logger, func_name,
                 'PUT /config is allowed only for the operation owner.'
             )
+        if xml_config is not None and not req_model.force and not is_test:
+            # A node that was removed by failover but still thinks it is in
+            # the cluster must not be able to overwrite the config of the
+            # nodes that took over.
+            try:
+                nc = NodeConfig()
+                stale_reason = get_stale_config_reason(
+                    nc.get_current_config_root(mcs_config_filename),
+                    nc.get_root_from_string(xml_config),
+                    nc.get_network_addresses_and_names(),
+                )
+            except Exception:
+                module_logger.warning(
+                    'Could not compare the new config with the local one.',
+                    exc_info=True
+                )
+                stale_reason = None
+            if stale_reason is not None:
+                module_logger.error(
+                    f'Rejected config from {request_manager_address}: '
+                    f'{stale_reason}.'
+                )
+                raise_422_error(
+                    module_logger, func_name,
+                    f'Stale config rejected: {stale_reason}.',
+                    exc_info=False
+                )
         request_response = {'timestamp': str(datetime.now())}
 
         if secrets:
