@@ -151,19 +151,19 @@ steps:
       SERVER_REMOTE: *server_remote
     commands:
       - cd /mdb/verylongdirnameforverystrangecpackbehavior
-      - echo "engine: $CI_COMMIT_SHA" > buildinfo.txt
-      - echo "server: $(git rev-parse HEAD)" >> buildinfo.txt
-      - echo "buildNo: $CI_PIPELINE_NUMBER" >> buildinfo.txt
-      - echo "serverBranch: $SERVER_REF" >> buildinfo.txt
-      - echo "serverRepo: $SERVER_REMOTE" >> buildinfo.txt
-      - echo "engineBranch: $CI_COMMIT_SOURCE_BRANCH" >> buildinfo.txt
-      - echo "engineRepo: https://github.com/$CI_REPO" >> buildinfo.txt
+      - 'echo "engine: $CI_COMMIT_SHA" > buildinfo.txt'
+      - 'echo "server: $(git rev-parse HEAD)" >> buildinfo.txt'
+      - 'echo "buildNo: $CI_PIPELINE_NUMBER" >> buildinfo.txt'
+      - 'echo "serverBranch: $SERVER_REF" >> buildinfo.txt'
+      - 'echo "serverRepo: $SERVER_REMOTE" >> buildinfo.txt'
+      - 'echo "engineBranch: $CI_COMMIT_SOURCE_BRANCH" >> buildinfo.txt'
+      - 'echo "engineRepo: https://github.com/$CI_REPO" >> buildinfo.txt'
       - mv buildinfo.txt ./${PLATFORM_KEY}/
       - yes | cp -vr ./${PLATFORM_KEY}/. /woodpecker/src/${PLATFORM_KEY}/
       - ls -l /woodpecker/src/${PLATFORM_KEY}
       - echo "check columnstore package:"
       - ls -l /woodpecker/src/${PLATFORM_KEY} | grep columnstore
-
+  
   - name: publish pkg
     image: amazon/aws-cli:2.22.30
     depends_on: [pkg, createrepo]
