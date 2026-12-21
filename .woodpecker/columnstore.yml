@@ -1,0 +1,393 @@
+when:
+  - event: [pull_request, cron]
+    branch: [stable-23.10]
+  - event: manual
+
+labels:
+  platform: linux/amd64
+
+variables:
+  - &builddir "verylongdirnameforverystrangecpackbehavior"
+  - &build_cmd "bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build"
+  - &server "10.6-enterprise"
+  - &server_remote "https://github.com/mariadb-corporation/MariaDBEnterprise"
+  - &arch "amd64"
+  - &prepare_timeout "1800"
+  - &smoke_timeout "1800"
+  - &mtr_timeout "18000"
+  - &cmapi_timeout "3600"
+  - &upgrade_timeout "3600"
+  - &regression_timeout "10800"
+
+matrix:
+  include:
+    - PLATFORM: rockylinux:8
+      PLATFORM_KEY: rockylinux8
+      PKG_FORMAT: rpm
+      IMG: rockylinux:8
+    - PLATFORM: rockylinux:9
+      PLATFORM_KEY: rockylinux9
+      PKG_FORMAT: rpm
+      IMG: detravi/rockylinux-9
+    - PLATFORM: rockylinux:10
+      PLATFORM_KEY: rockylinux10
+      PKG_FORMAT: rpm
+      IMG: detravi/rockylinux-10
+    - PLATFORM: debian:12
+      PLATFORM_KEY: debian12
+      PKG_FORMAT: deb
+      IMG: detravi/debian-12
+    - PLATFORM: ubuntu:22.04
+      PLATFORM_KEY: ubuntu22.04
+      PKG_FORMAT: deb
+      IMG: detravi/ubuntu-22.04
+    - PLATFORM: ubuntu:24.04
+      PLATFORM_KEY: ubuntu24.04
+      PKG_FORMAT: deb
+      IMG: detravi/ubuntu-24.04
+
+clone:
+  - name: clone
+    image: woodpeckerci/plugin-git
+    settings:
+      depth: 10
+
+steps:
+  - name: submodules
+    image: alpine/git:2.49.0
+    commands:
+      - git submodule update --init --recursive
+      - git config cmake.update-submodules no
+      - git rev-parse --abbrev-ref HEAD && git rev-parse HEAD
+
+  - name: clone-mdb
+    image: alpine/git:2.49.0
+    depends_on: [submodules]
+    volumes:
+      - /mdb:/mdb
+    environment:
+      SERVER_REF: "10.6-enterprise"
+      SERVER_REMOTE: *server_remote
+      SERVER_SHA: "10.6-enterprise"
+    commands:
+      - echo "$SERVER_REF"
+      - echo "$SERVER_REMOTE"
+      - mkdir -p /mdb/verylongdirnameforverystrangecpackbehavior && cd /mdb/verylongdirnameforverystrangecpackbehavior
+      - git config --global url."https://github.com/".insteadOf git@github.com:
+      - git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none clone --recurse-submodules --depth 200 --branch "$SERVER_REF" "$SERVER_REMOTE" .
+      - git reset --hard "$SERVER_SHA"
+      - git rev-parse --abbrev-ref HEAD && git rev-parse HEAD
+      - git config cmake.update-submodules no
+      - rm -rf storage/columnstore/columnstore
+      - cp -r /woodpecker/src /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore
+
+  - name: build
+    image: ${IMG}
+    depends_on: [clone-mdb]
+    volumes:
+      - /mdb:/mdb
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+      AWS_ACCESS_KEY_ID:
+        from_secret: aws_access_key_id
+      AWS_SECRET_ACCESS_KEY:
+        from_secret: aws_secret_access_key
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      SCCACHE_BUCKET: cs-sccache
+      SCCACHE_REGION: us-east-1
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: "${PLATFORM_KEY}stable-23.1010.6-enterpriseamd64"
+    commands:
+      - mkdir -p /mdb/verylongdirnameforverystrangecpackbehavior/${PLATFORM_KEY}
+      - >
+        bash -c "set -o pipefail &&
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/bootstrap_mcs.sh
+        --build-type RelWithDebInfo
+        --distro ${PLATFORM}
+        --build-packages --install-deps --sccache
+        --build-path /mdb/verylongdirnameforverystrangecpackbehavior/builddir
+        2>&1 | bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/ansi2txt.sh
+        /mdb/verylongdirnameforverystrangecpackbehavior/${PLATFORM_KEY}/build.log"
+
+  - name: cmapi build
+    image: ${IMG}
+    depends_on: [clone-mdb]
+    volumes:
+      - /mdb:/mdb
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/build_cmapi.sh --distro ${PLATFORM}
+
+  - name: cmapi sbom
+    image: ${IMG}
+    depends_on: [cmapi build]
+    volumes:
+      - /mdb:/mdb
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/generate_cmapi_sbom.sh --distro ${PLATFORM}
+
+  - name: createrepo
+    image: ${IMG}
+    depends_on: [build, cmapi build, cmapi sbom]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+    commands:
+      - bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/createrepo.sh --result ${PLATFORM_KEY}
+
+  - name: pkg
+    image: alpine/git:2.49.0
+    depends_on: [createrepo]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+    environment:
+      SERVER_REF: "10.6-enterprise"
+      SERVER_REMOTE: *server_remote
+    commands:
+      - cd /mdb/verylongdirnameforverystrangecpackbehavior
+      - echo "engine: $CI_COMMIT_SHA" > buildinfo.txt
+      - echo "server: $(git rev-parse HEAD)" >> buildinfo.txt
+      - echo "buildNo: $CI_PIPELINE_NUMBER" >> buildinfo.txt
+      - echo "serverBranch: $SERVER_REF" >> buildinfo.txt
+      - echo "serverRepo: $SERVER_REMOTE" >> buildinfo.txt
+      - echo "engineBranch: $CI_COMMIT_SOURCE_BRANCH" >> buildinfo.txt
+      - echo "engineRepo: https://github.com/$CI_REPO" >> buildinfo.txt
+      - mv buildinfo.txt ./${PLATFORM_KEY}/
+      - yes | cp -vr ./${PLATFORM_KEY}/. /woodpecker/src/${PLATFORM_KEY}/
+      - ls -l /woodpecker/src/${PLATFORM_KEY}
+      - echo "check columnstore package:"
+      - ls -l /woodpecker/src/${PLATFORM_KEY} | grep columnstore
+
+  - name: publish pkg
+    image: amazon/aws-cli:2.22.30
+    depends_on: [pkg, createrepo]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+    environment:
+      AWS_ACCESS_KEY_ID:
+        from_secret: aws_access_key_id
+      AWS_SECRET_ACCESS_KEY:
+        from_secret: aws_secret_access_key
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+    commands:
+      - sleep 10
+      - ls -lR ${PLATFORM_KEY}
+      - >
+        source /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/VERSION &&
+        CURRENT_VERSION=${COLUMNSTORE_VERSION_MAJOR}.${COLUMNSTORE_VERSION_MINOR}.${COLUMNSTORE_VERSION_PATCH} &&
+        aws s3 rm s3://cspkg/stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise/amd64/${PLATFORM_KEY}/
+        --recursive --exclude "*"
+        --include "*columnstore*.deb" --include "*columnstore*.rpm"
+        --exclude "*${CURRENT_VERSION}*.deb" --exclude "*${CURRENT_VERSION}*.rpm"
+        --only-show-errors
+      - aws s3 sync ${PLATFORM_KEY}/ s3://cspkg/stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise/amd64/${PLATFORM_KEY} --only-show-errors
+      - echo "Data uploaded to https://cspkg.s3.amazonaws.com/index.html?prefix=stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise/amd64/${PLATFORM_KEY}/"
+
+  - name: smoke
+    image: docker:28.2.2
+    depends_on: [publish pkg]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    commands:
+      - >
+        sh -c "apk add bash && timeout 1800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/prepare_test_container.sh
+        --container-name smoke${CI_PIPELINE_NUMBER}
+        --docker-image ${IMG}
+        --result-path ${PLATFORM_KEY}
+        --packages-url https://cspkg.s3.amazonaws.com/stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise
+        --do-setup true --do-install true --do-install-builddeps true"
+      - >
+        timeout 1800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/run_smoke.sh
+        --container-name smoke${CI_PIPELINE_NUMBER}
+
+  - name: smokelog
+    image: docker:28.2.2
+    depends_on: [smoke]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    commands:
+      - >
+        sh -c "apk add bash &&
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/report_test_stage.sh
+        --container-name smoke${CI_PIPELINE_NUMBER}
+        --result-path ${PLATFORM_KEY}
+        --stage smoke"
+
+  - name: cmapi test
+    image: docker:git
+    depends_on: [publish pkg]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      PYTHONPATH: /usr/share/columnstore/cmapi/deps
+    commands:
+      - >
+        sh -c "apk add bash && timeout 1800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/prepare_test_container.sh
+        --container-name cmapi${CI_PIPELINE_NUMBER}
+        --docker-image ${IMG}
+        --result-path ${PLATFORM_KEY}
+        --packages-url https://cspkg.s3.amazonaws.com/stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise
+        --do-setup true --do-install true --do-install-builddeps true"
+      - >
+        apk add bash && timeout 3600
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/run_cmapi_test.sh
+        --container-name cmapi${CI_PIPELINE_NUMBER}
+        --pkg-format ${PKG_FORMAT}
+
+  - name: cmapilog
+    image: docker:28.2.2
+    depends_on: [cmapi test]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    commands:
+      - >
+        sh -c "apk add bash &&
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/report_test_stage.sh
+        --container-name cmapi${CI_PIPELINE_NUMBER}
+        --result-path ${PLATFORM_KEY}
+        --stage cmapi"
+
+  - name: mtr
+    image: docker:git
+    depends_on: [smoke]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      MTR_FULL_SUITE: "false"
+    commands:
+      - >
+        sh -c "apk add bash && timeout 1800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/prepare_test_container.sh
+        --container-name mtr${CI_PIPELINE_NUMBER}
+        --docker-image ${IMG}
+        --result-path ${PLATFORM_KEY}
+        --packages-url https://cspkg.s3.amazonaws.com/stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise
+        --do-setup true --do-install true --do-install-builddeps true"
+      - >
+        apk add bash && timeout 18000
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/run_mtr.sh
+        --container-name mtr${CI_PIPELINE_NUMBER}
+        --distro ${PLATFORM}
+        --run-as-extern
+        --triggering-event ${CI_PIPELINE_EVENT}
+        --full-mtr "$MTR_FULL_SUITE"
+
+  - name: mtrlog
+    image: docker:28.2.2
+    depends_on: [mtr]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    commands:
+      - >
+        sh -c "apk add bash &&
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/report_test_stage.sh
+        --container-name mtr${CI_PIPELINE_NUMBER}
+        --result-path ${PLATFORM_KEY}
+        --stage mtr"
+
+  - name: test000.sh
+    image: docker:git
+    depends_on: [mtr, publish pkg]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      REGRESSION_TIMEOUT:
+        from_secret: regression_timeout
+      REGRESSION_BRANCH_REF: ${CI_COMMIT_SOURCE_BRANCH}
+      REGRESSION_REF_AUX: "stable-23.10"
+    commands:
+      - >
+        sh -c "apk add bash && timeout 1800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/prepare_test_container.sh
+        --container-name regression${CI_PIPELINE_NUMBER}
+        --docker-image ${IMG}
+        --result-path ${PLATFORM_KEY}
+        --packages-url https://cspkg.s3.amazonaws.com/stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise
+        --do-setup true --do-install true --do-install-builddeps true"
+      - 'export REGRESSION_REF=${REGRESSION_REF:-$(git ls-remote https://github.com/mariadb-corporation/mariadb-columnstore-regression-test --h --sort origin "refs/heads/$REGRESSION_BRANCH_REF" | sed "s#.*refs/heads/##")}'
+      - 'export REGRESSION_REF=${REGRESSION_REF:-$REGRESSION_REF_AUX}'
+      - >
+        apk add bash && timeout 10800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/run_regression.sh
+        --container-name regression${CI_PIPELINE_NUMBER}
+        --test-name test000.sh
+        --distro ${PLATFORM}
+        --regression-branch "$REGRESSION_REF"
+        --regression-timeout "$REGRESSION_TIMEOUT"
+
+  - name: test001.sh
+    image: docker:git
+    depends_on: [test000.sh]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      REGRESSION_TIMEOUT:
+        from_secret: regression_timeout
+      REGRESSION_BRANCH_REF: ${CI_COMMIT_SOURCE_BRANCH}
+      REGRESSION_REF_AUX: "stable-23.10"
+    commands:
+      - >
+        sh -c "apk add bash && timeout 1800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/prepare_test_container.sh
+        --container-name regression${CI_PIPELINE_NUMBER}
+        --docker-image ${IMG}
+        --result-path ${PLATFORM_KEY}
+        --packages-url https://cspkg.s3.amazonaws.com/stable-23.10/${CI_PIPELINE_EVENT}/${CI_PIPELINE_NUMBER}/10.6-enterprise
+        --do-setup true --do-install true --do-install-builddeps true"
+      - 'export REGRESSION_REF=${REGRESSION_REF:-$(git ls-remote https://github.com/mariadb-corporation/mariadb-columnstore-regression-test --h --sort origin "refs/heads/$REGRESSION_BRANCH_REF" | sed "s#.*refs/heads/##")}'
+      - 'export REGRESSION_REF=${REGRESSION_REF:-$REGRESSION_REF_AUX}'
+      - >
+        apk add bash && timeout 10800
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/run_regression.sh
+        --container-name regression${CI_PIPELINE_NUMBER}
+        --test-name test001.sh
+        --distro ${PLATFORM}
+        --regression-branch "$REGRESSION_REF"
+        --regression-timeout "$REGRESSION_TIMEOUT"
+
+  - name: regressionlog
+    image: docker:28.2.2
+    depends_on: [test001.sh]
+    when:
+      status: [success, failure]
+    volumes:
+      - /mdb:/mdb
+      - /var/run/docker.sock:/var/run/docker.sock
+    commands:
+      - >
+        sh -c "apk add bash &&
+        bash /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore/build/report_test_stage.sh
+        --container-name regression${CI_PIPELINE_NUMBER}
+        --result-path ${PLATFORM_KEY}
+        --stage regression"
