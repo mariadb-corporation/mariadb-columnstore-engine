@@ -3238,7 +3238,6 @@ void ha_mcs_impl_start_bulk_insert(ha_rows rows, TABLE* table, bool is_cache_ins
       std::istringstream ss(aCmdLine);
       std::string arg;
       std::vector<std::string> v2;
-      unsigned int i = 0;
 
       while (ss >> arg)
       {
