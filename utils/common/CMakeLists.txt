@@ -8,6 +8,7 @@ set(common_LIB_SRCS
     cgroupconfigurator.cpp
     MonitorProcMem.cpp
     nullvaluemanip.cpp
+    processuser.cpp
     threadnaming.cpp
     utils_utf8.cpp
     statistics.cpp
@@ -15,4 +16,4 @@ set(common_LIB_SRCS
 )
 
 columnstore_library(common ${common_LIB_SRCS})
-columnstore_link(common boost_filesystem configcpp loggingcpp messageqcpp)
+columnstore_link(common boost_filesystem boost_program_options configcpp loggingcpp messageqcpp)
