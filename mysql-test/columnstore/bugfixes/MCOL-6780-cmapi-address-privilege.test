@@ -1,0 +1,43 @@
+#
+# MCOL-6780: columnstore_dataload() sends the CMAPI key and the S3 credentials of the
+# server to the address in columnstore_cmapi_*, so an account with no privileges must
+# not be able to change that address.
+#
+--source ../include/have_columnstore.inc
+
+CREATE USER mcol6780@localhost IDENTIFIED BY 'Mcs_Test-6780';
+
+--disable_connect_log
+--connect (con1,localhost,mcol6780,Mcs_Test-6780,*NO-ONE*)
+
+--echo # No privileges: the address can't be changed
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SET SESSION columnstore_cmapi_host='http://127.0.0.1';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SET SESSION columnstore_cmapi_port=12345;
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SET SESSION columnstore_cmapi_version='0.4.0/other';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SET STATEMENT columnstore_cmapi_host='http://127.0.0.1' FOR SELECT 1;
+SELECT @@session.columnstore_cmapi_host = @@global.columnstore_cmapi_host AS host_same,
+       @@session.columnstore_cmapi_port = @@global.columnstore_cmapi_port AS port_same,
+       @@session.columnstore_cmapi_version = @@global.columnstore_cmapi_version AS version_same;
+
+--echo # No privileges: own credentials can still be set
+SET SESSION columnstore_cmapi_key='k', columnstore_s3_key='k', columnstore_s3_secret='s', columnstore_s3_region='r';
+
+--disconnect con1
+--connection default
+
+--echo # SUPER: the address can be changed, values are validated
+SET SESSION columnstore_cmapi_host='http://127.0.0.1', columnstore_cmapi_port=12345, columnstore_cmapi_version='0.4.1';
+SELECT @@session.columnstore_cmapi_host, @@session.columnstore_cmapi_port, @@session.columnstore_cmapi_version;
+--error ER_WRONG_VALUE_FOR_VAR
+SET SESSION columnstore_cmapi_port=99;
+--error ER_WRONG_VALUE_FOR_VAR
+SET SESSION columnstore_cmapi_port=65536;
+--error ER_WRONG_VALUE_FOR_VAR
+SET SESSION columnstore_cmapi_host=NULL;
+SET SESSION columnstore_cmapi_host=DEFAULT, columnstore_cmapi_port=DEFAULT, columnstore_cmapi_version=DEFAULT;
+
+DROP USER mcol6780@localhost;
