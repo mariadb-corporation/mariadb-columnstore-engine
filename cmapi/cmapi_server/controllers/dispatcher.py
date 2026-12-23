@@ -404,6 +404,16 @@ dispatcher.connect(
 )
 
 
+# /_version/node/replica-status (GET)
+dispatcher.connect(
+    name = 'get_replica_status',
+    route = f'/cmapi/{_version}/node/replica-status',
+    action = 'replica_status',
+    controller = NodeController(),
+    conditions = {'method': ['GET']}
+)
+
+
 # /_version/node/repo-pkg-versions (GET)
 dispatcher.connect(
     name = 'get_repo_pkg_versions',
