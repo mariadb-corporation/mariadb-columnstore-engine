@@ -839,6 +839,209 @@ def install_es(
         TimeElapsedColumn(),
         console=console,
     ) as progress:
+        # Set up the repo and check everything that depends on it while the
+        # cluster is still running, so a failure here causes no downtime.
+        step0_1_install_es_repo = progress.add_task(
+            'Installing MariaDB ES repository on each node...', total=None
+        )
+        _, repo_errors = run_node_step_on_cluster(
+            active_nodes,
+            method_name='install_repo',
+            action_label='Installing ES repository',
+            progress=progress,
+            task_id=step0_1_install_es_repo,
+            token=token,
+            mariadb_version=target_version,
+        )
+        if repo_errors:
+            failed_node = next(iter(repo_errors))
+            progress.update(
+                step0_1_install_es_repo,
+                description=f'[red]Repository installation failed on {failed_node} ✗',
+                total=100, completed=True
+            )
+            progress.stop_task(step0_1_install_es_repo)
+            progress.stop()
+            console.print(f'[red]ERROR:[/red] Repository installation failed on {failed_node}.')
+            console.print(f'[red]{repo_errors[failed_node]}[/red]')
+            console.print('[yellow]Nothing was upgraded or stopped yet. Fix the issue and retry.[/yellow]')
+            raise typer.Exit(code=1)
+        progress.update(
+            step0_1_install_es_repo,
+            description=f'[green]Repository installed on {len(active_nodes)} node(s) ✓',
+            total=100, completed=True
+        )
+        progress.stop_task(step0_1_install_es_repo)
+
+        if target_version == 'latest':
+            # PackageManager accepts latest versions so no need to get numeric
+            mdb_target_ver = mcs_target_ver = cmapi_target_ver = 'latest'
+        else:
+            step0_2_get_available_versions = progress.add_task(
+                'Getting available versions of packages...', total=None
+            )
+            available_versions_resp = node_api_client.repo_pkg_versions()
+            mdb_target_ver = available_versions_resp['server_version']
+            mcs_target_ver = available_versions_resp['columnstore_version']
+            cmapi_target_ver = available_versions_resp['cmapi_version']
+
+            # This catches cases where Columnstore package isn't available for the target OS
+            # but the package manager returns the currently installed version. Currently known
+            # issue with apt on debian12 removed package version shows in `apt show` and in `apt
+            # policy` if no other candidates found)
+            requested_changes = {
+                'MariaDB server': (mdb_curr_ver, mdb_target_ver),
+                'Columnstore': (mcs_curr_ver, mcs_target_ver),
+            }
+            if should_upgrade_cmapi:
+                requested_changes['CMAPI'] = (cmapi_curr_ver, cmapi_target_ver)
+
+            unchanged = [
+                name for name, (cur, tgt) in requested_changes.items()
+                if ComparableVersion(cur) == ComparableVersion(tgt)
+            ]
+            if unchanged and len(unchanged) != len(requested_changes):
+                progress.update(
+                    step0_2_get_available_versions,
+                    description='[red]Required packages not found in repository ✗',
+                    total=100,
+                    completed=True,
+                )
+                progress.stop_task(step0_2_get_available_versions)
+                progress.stop()
+                console.print('[red]ERROR:[/red] Repository does not provide required packages:')
+                console.print(f"[red]- {',\n-'.join(unchanged)}[/red]")
+                console.print(
+                    (
+                        '[yellow]Nothing was installed or stopped yet. Please choose a different ES version. '
+                        'Probably this version does not exist for your OS.[/yellow]'
+                    )
+                )
+                raise typer.Exit(code=1)
+            progress.update(
+                step0_2_get_available_versions,
+                description=(
+                    f'[green]Available versions: ES {mdb_target_ver}, '
+                    f'Columnstore {mcs_target_ver}, CMAPI {cmapi_target_ver} ✓'
+                ),
+                total=100, completed=True
+            )
+            progress.stop_task(step0_2_get_available_versions)
+
+        # Optional MariaDB packages (backup, plugins, devel, test...) are
+        # reinstalled at the target version during the upgrade. Check they
+        # exist in the repo now, while nothing is stopped or upgraded yet.
+        step0_3_extra_packages = progress.add_task(
+            'Checking optional MariaDB packages on each node...', total=None
+        )
+        extras_results, extras_errors = run_node_step_on_cluster(
+            active_nodes,
+            method_name='check_extra_packages',
+            action_label='Checking optional MariaDB packages',
+            progress=progress,
+            task_id=step0_3_extra_packages,
+            mariadb_version=mdb_target_ver,
+        )
+        if extras_errors:
+            failed_node = next(iter(extras_errors))
+            progress.update(
+                step0_3_extra_packages,
+                description=(
+                    f'[red]Optional packages check failed on {failed_node} ✗'
+                ),
+                total=100, completed=True
+            )
+            progress.stop_task(step0_3_extra_packages)
+            progress.stop()
+            console.print(
+                f'[red]ERROR:[/red] Optional MariaDB packages check failed '
+                f'on {failed_node}.'
+            )
+            console.print(f'[red]{extras_errors[failed_node]}[/red]')
+            console.print(
+                '[yellow]Nothing was upgraded or stopped yet. Fix the issue and retry.[/yellow]'
+            )
+            raise typer.Exit(code=1)
+        extras_installed = {
+            node: res.get('installed', [])
+            for node, res in extras_results.items() if res.get('installed')
+        }
+        extras_unavailable = {
+            node: res.get('unavailable', [])
+            for node, res in extras_results.items() if res.get('unavailable')
+        }
+        for node, pkgs in extras_installed.items():
+            logger.info(
+                'Optional MariaDB packages on %s: %s', node, ', '.join(pkgs)
+            )
+        if extras_unavailable:
+            unavailable_lines = [
+                f'  - {node}: {", ".join(pkgs)}'
+                for node, pkgs in extras_unavailable.items()
+            ]
+            if not ignore_unavailable_extras:
+                progress.update(
+                    step0_3_extra_packages,
+                    description=(
+                        '[red]Optional packages not available in repository ✗'
+                    ),
+                    total=100, completed=True
+                )
+                progress.stop_task(step0_3_extra_packages)
+                progress.stop()
+                console.print(
+                    '[red]ERROR:[/red] Installed optional MariaDB packages are '
+                    'not available in the repository at the target version:'
+                )
+                for line in unavailable_lines:
+                    console.print(f'[red]{escape(line)}[/red]')
+                console.print(
+                    '[yellow]Nothing was upgraded or stopped yet. Remove these packages, '
+                    'choose a different ES version, or re-run with '
+                    '--ignore-unavailable-extras to upgrade without them '
+                    '(they will be removed and not reinstalled).[/yellow]'
+                )
+                raise typer.Exit(code=1)
+            logger.warning(
+                'Optional MariaDB packages not available, will be skipped '
+                '(--ignore-unavailable-extras):\n%s',
+                '\n'.join(unavailable_lines),
+            )
+            post_print(
+                'WARNING: these optional MariaDB packages were not available '
+                'at the target version and were NOT reinstalled '
+                '(--ignore-unavailable-extras):', 'yellow'
+            )
+            for line in unavailable_lines:
+                post_print(escape(line), 'yellow')
+            progress.update(
+                step0_3_extra_packages,
+                description=(
+                    '[yellow]Some optional packages will be skipped '
+                    '(--ignore-unavailable-extras) ⚠'
+                ),
+                total=100, completed=True
+            )
+        elif extras_installed:
+            all_extras = sorted({
+                pkg for pkgs in extras_installed.values() for pkg in pkgs
+            })
+            progress.update(
+                step0_3_extra_packages,
+                description=(
+                    '[green]Optional packages to upgrade: '
+                    f'{escape(", ".join(all_extras))} ✓'
+                ),
+                total=100, completed=True
+            )
+        else:
+            progress.update(
+                step0_3_extra_packages,
+                description='[green]No optional MariaDB packages installed ✓',
+                total=100, completed=True
+            )
+        progress.stop_task(step0_3_extra_packages)
+
         step1_stop_cluster = progress.add_task('Stopping MCS cluster...', total=None)
         logger.info('Stopping MCS cluster...')
         with TransactionManager(
@@ -911,207 +1114,6 @@ def install_es(
         )
         progress.stop_task(step2_stop_mariadb)
 
-        step3_install_es_repo = progress.add_task(
-            'Installing MariaDB ES repository on each node...', total=None
-        )
-        _, repo_errors = run_node_step_on_cluster(
-            active_nodes,
-            method_name='install_repo',
-            action_label='Installing ES repository',
-            progress=progress,
-            task_id=step3_install_es_repo,
-            token=token,
-            mariadb_version=target_version,
-        )
-        if repo_errors:
-            failed_node = next(iter(repo_errors))
-            progress.update(
-                step3_install_es_repo,
-                description=f'[red]Repository installation failed on {failed_node} ✗',
-                total=100, completed=True
-            )
-            progress.stop_task(step3_install_es_repo)
-            progress.stop()
-            console.print(f'[red]ERROR:[/red] Repository installation failed on {failed_node}.')
-            console.print(f'[red]{repo_errors[failed_node]}[/red]')
-            console.print('[yellow]Nothing was upgraded yet. Fix the issue and retry.[/yellow]')
-            raise typer.Exit(code=1)
-        progress.update(
-            step3_install_es_repo,
-            description=f'[green]Repository installed on {len(active_nodes)} node(s) ✓',
-            total=100, completed=True
-        )
-        progress.stop_task(step3_install_es_repo)
-
-        if target_version == 'latest':
-            # PackageManager accepts latest versions so no need to get numeric
-            mdb_target_ver = mcs_target_ver = cmapi_target_ver = 'latest'
-        else:
-            step3_5_get_available_versions = progress.add_task(
-                'Getting available versions of packages...', total=None
-            )
-            available_versions_resp = node_api_client.repo_pkg_versions()
-            mdb_target_ver = available_versions_resp['server_version']
-            mcs_target_ver = available_versions_resp['columnstore_version']
-            cmapi_target_ver = available_versions_resp['cmapi_version']
-
-            # This catches cases where Columnstore package isn't available for the target OS
-            # but the package manager returns the currently installed version. Currently known
-            # issue with apt on debian12 removed package version shows in `apt show` and in `apt
-            # policy` if no other candidates found)
-            requested_changes = {
-                'MariaDB server': (mdb_curr_ver, mdb_target_ver),
-                'Columnstore': (mcs_curr_ver, mcs_target_ver),
-            }
-            if should_upgrade_cmapi:
-                requested_changes['CMAPI'] = (cmapi_curr_ver, cmapi_target_ver)
-
-            unchanged = [
-                name for name, (cur, tgt) in requested_changes.items()
-                if ComparableVersion(cur) == ComparableVersion(tgt)
-            ]
-            if unchanged and len(unchanged) != len(requested_changes):
-                progress.update(
-                    step3_5_get_available_versions,
-                    description='[red]Required packages not found in repository ✗',
-                    total=100,
-                    completed=True,
-                )
-                progress.stop_task(step3_5_get_available_versions)
-                progress.stop()
-                console.print('[red]ERROR:[/red] Repository does not provide required packages:')
-                console.print(f"[red]- {',\n-'.join(unchanged)}[/red]")
-                console.print(
-                    (
-                        '[yellow]Nothing was installed yet. Please choose a different ES version. '
-                        'Probably this version does not exist for your OS.[/yellow]'
-                    )
-                )
-                raise typer.Exit(code=1)
-            progress.update(
-                step3_5_get_available_versions,
-                description=(
-                    f'[green]Available versions: ES {mdb_target_ver}, '
-                    f'Columnstore {mcs_target_ver}, CMAPI {cmapi_target_ver} ✓'
-                ),
-                total=100, completed=True
-            )
-            progress.stop_task(step3_5_get_available_versions)
-
-        # Optional MariaDB packages (backup, plugins, devel, test...) are
-        # reinstalled at the target version during the upgrade. Check they
-        # exist in the repo now, while nothing is upgraded yet.
-        step3_6_extra_packages = progress.add_task(
-            'Checking optional MariaDB packages on each node...', total=None
-        )
-        extras_results, extras_errors = run_node_step_on_cluster(
-            active_nodes,
-            method_name='check_extra_packages',
-            action_label='Checking optional MariaDB packages',
-            progress=progress,
-            task_id=step3_6_extra_packages,
-            mariadb_version=mdb_target_ver,
-        )
-        if extras_errors:
-            failed_node = next(iter(extras_errors))
-            progress.update(
-                step3_6_extra_packages,
-                description=(
-                    f'[red]Optional packages check failed on {failed_node} ✗'
-                ),
-                total=100, completed=True
-            )
-            progress.stop_task(step3_6_extra_packages)
-            progress.stop()
-            console.print(
-                f'[red]ERROR:[/red] Optional MariaDB packages check failed '
-                f'on {failed_node}.'
-            )
-            console.print(f'[red]{extras_errors[failed_node]}[/red]')
-            console.print(
-                '[yellow]Nothing was upgraded yet. Fix the issue and retry.[/yellow]'
-            )
-            raise typer.Exit(code=1)
-        extras_installed = {
-            node: res.get('installed', [])
-            for node, res in extras_results.items() if res.get('installed')
-        }
-        extras_unavailable = {
-            node: res.get('unavailable', [])
-            for node, res in extras_results.items() if res.get('unavailable')
-        }
-        for node, pkgs in extras_installed.items():
-            logger.info(
-                'Optional MariaDB packages on %s: %s', node, ', '.join(pkgs)
-            )
-        if extras_unavailable:
-            unavailable_lines = [
-                f'  - {node}: {", ".join(pkgs)}'
-                for node, pkgs in extras_unavailable.items()
-            ]
-            if not ignore_unavailable_extras:
-                progress.update(
-                    step3_6_extra_packages,
-                    description=(
-                        '[red]Optional packages not available in repository ✗'
-                    ),
-                    total=100, completed=True
-                )
-                progress.stop_task(step3_6_extra_packages)
-                progress.stop()
-                console.print(
-                    '[red]ERROR:[/red] Installed optional MariaDB packages are '
-                    'not available in the repository at the target version:'
-                )
-                for line in unavailable_lines:
-                    console.print(f'[red]{escape(line)}[/red]')
-                console.print(
-                    '[yellow]Nothing was upgraded yet. Remove these packages, '
-                    'choose a different ES version, or re-run with '
-                    '--ignore-unavailable-extras to upgrade without them '
-                    '(they will be removed and not reinstalled).[/yellow]'
-                )
-                raise typer.Exit(code=1)
-            logger.warning(
-                'Optional MariaDB packages not available, will be skipped '
-                '(--ignore-unavailable-extras):\n%s',
-                '\n'.join(unavailable_lines),
-            )
-            post_print(
-                'WARNING: these optional MariaDB packages were not available '
-                'at the target version and were NOT reinstalled '
-                '(--ignore-unavailable-extras):', 'yellow'
-            )
-            for line in unavailable_lines:
-                post_print(escape(line), 'yellow')
-            progress.update(
-                step3_6_extra_packages,
-                description=(
-                    '[yellow]Some optional packages will be skipped '
-                    '(--ignore-unavailable-extras) ⚠'
-                ),
-                total=100, completed=True
-            )
-        elif extras_installed:
-            all_extras = sorted({
-                pkg for pkgs in extras_installed.values() for pkg in pkgs
-            })
-            progress.update(
-                step3_6_extra_packages,
-                description=(
-                    '[green]Optional packages to upgrade: '
-                    f'{escape(", ".join(all_extras))} ✓'
-                ),
-                total=100, completed=True
-            )
-        else:
-            progress.update(
-                step3_6_extra_packages,
-                description='[green]No optional MariaDB packages installed ✓',
-                total=100, completed=True
-            )
-        progress.stop_task(step3_6_extra_packages)
-
         step4_preupgrade_backup = progress.add_task(
             'Starting pre-upgrade backup DBRM and configs on each node...', total=None
         )
@@ -1138,7 +1140,8 @@ def install_es(
             )
             console.print(f'[red]{backup_errors[failed_node]}[/red]')
             console.print(
-                '[yellow]Nothing was upgraded yet. Fix the issue and retry.[/yellow]'
+                '[yellow]Nothing was upgraded yet, but the Columnstore cluster '
+                'and MariaDB server are stopped. Fix the issue and retry.[/yellow]'
             )
             raise typer.Exit(code=1)
         progress.update(
@@ -1153,7 +1156,7 @@ def install_es(
         )
         # Iterate node by node so long-running package upgrades report which
         # node is currently being upgraded (a single node can take minutes).
-        _, upgrade_errors = run_node_step_on_cluster(
+        upgrade_results, upgrade_errors = run_node_step_on_cluster(
             active_nodes,
             method_name='upgrade_mdb_mcs',
             action_label='Upgrading MariaDB and Columnstore',
@@ -1187,6 +1190,25 @@ def install_es(
             total=100, completed=True
         )
         progress.stop_task(step5_upgrade_mdb_mcs)
+
+        extras_failed = {
+            node: res['failed_extra_packages']
+            for node, res in upgrade_results.items()
+            if res.get('failed_extra_packages')
+        }
+        if extras_failed:
+            post_print(
+                'WARNING: MariaDB and Columnstore were upgraded, but these '
+                'optional MariaDB packages failed to reinstall. Install them '
+                f'manually at version {mdb_target_ver} (see the CMAPI log on '
+                'the node for details):', 'yellow'
+            )
+            for node, pkgs in extras_failed.items():
+                logger.warning(
+                    'Optional MariaDB packages failed to reinstall on %s: %s',
+                    node, ', '.join(pkgs),
+                )
+                post_print(escape(f'  - {node}: {", ".join(pkgs)}'), 'yellow')
 
         # Fix columnstore.cnf on each node: the old cnf was renamed to .bak
         # by postrm during package removal, and a fresh cnf was installed with

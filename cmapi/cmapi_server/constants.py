@@ -292,6 +292,11 @@ UPGRADE_DIR = '/tmp/mcs_install_es'
 UPGRADE_BACKUP_DIR = os.path.join(UPGRADE_DIR, 'backup')
 UPGRADE_STALE_REPOS_DIR = os.path.join(UPGRADE_BACKUP_DIR, 'stale_repos')
 UPGRADE_LOG_FILEPATH = os.path.join(UPGRADE_DIR, 'mcs_cli_install_es.log')
+# Optional MariaDB packages to reinstall, saved for the time of an upgrade.
+# Not in UPGRADE_DIR: must survive a reboot between a failed run and a retry.
+UPGRADE_PENDING_EXTRAS_PATH = os.path.join(
+    MCS_DATA_PATH, 'cmapi_pending_extra_packages.json'
+)
 MDB_COLUMNSTORE_RHEL_CNF_PATH = '/etc/my.cnf.d/columnstore.cnf'
 MDB_COLUMNSTORE_DEB_CNF_PATH = '/etc/mysql/mariadb.conf.d/columnstore.cnf'
 # Config options that may not be supported in older MariaDB versions

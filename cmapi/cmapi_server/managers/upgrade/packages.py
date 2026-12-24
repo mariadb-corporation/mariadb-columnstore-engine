@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -10,6 +11,7 @@ from cmapi_server.constants import (
     MDB_SERVER_PACKAGE_NAME,
     MDB_COLUMNSTORE_DEB_CNF_PATH,
     MDB_COLUMNSTORE_RHEL_CNF_PATH,
+    UPGRADE_PENDING_EXTRAS_PATH,
     PkgType,
     get_pkg_type,
 )
@@ -42,6 +44,71 @@ def get_installed_packages(
         name for name in package_names
         if is_package_installed(name, pkg_type)
     ]
+
+
+def load_pending_extra_packages() -> List[str]:
+    """Return optional packages saved by an upgrade that didn't finish."""
+    try:
+        with open(UPGRADE_PENDING_EXTRAS_PATH, encoding='utf-8') as file:
+            pending = json.load(file)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        logging.warning(
+            'Failed to read %s, ignoring it: %s',
+            UPGRADE_PENDING_EXTRAS_PATH, exc,
+        )
+        return []
+    if not isinstance(pending, list):
+        logging.warning(
+            'Unexpected content of %s, ignoring it.',
+            UPGRADE_PENDING_EXTRAS_PATH,
+        )
+        return []
+    return pending
+
+
+def save_pending_extra_packages(package_names: List[str]):
+    """Save optional packages that have to be reinstalled by the upgrade.
+
+    :raises CMAPIBasicError: if the list can't be saved
+    """
+    tmp_path = f'{UPGRADE_PENDING_EXTRAS_PATH}.tmp'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as file:
+            json.dump(package_names, file)
+        os.replace(tmp_path, UPGRADE_PENDING_EXTRAS_PATH)
+    except OSError as exc:
+        raise CMAPIBasicError(
+            'Failed to save the list of optional MariaDB packages to '
+            f'{UPGRADE_PENDING_EXTRAS_PATH}: {exc}. '
+            'Nothing was changed on this node.'
+        ) from exc
+
+
+def clear_pending_extra_packages():
+    """Forget optional packages saved by save_pending_extra_packages."""
+    try:
+        os.remove(UPGRADE_PENDING_EXTRAS_PATH)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logging.warning(
+            'Failed to remove %s: %s', UPGRADE_PENDING_EXTRAS_PATH, exc
+        )
+
+
+def get_installed_or_pending_packages(
+    package_names: Iterable[str], pkg_type: PkgType
+) -> List[str]:
+    """Return packages installed now or removed by an unfinished upgrade.
+
+    Only names from package_names are returned, whatever the saved list has.
+    """
+    names = list(package_names)
+    found = set(get_installed_packages(names, pkg_type))
+    pending = load_pending_extra_packages()
+    return [name for name in names if name in found or name in pending]
 
 
 def get_available_versions(package_name: str, pkg_type: PkgType) -> List[str]:
@@ -237,13 +304,14 @@ class PackagesManager:
     def get_installed_extra_packages(self) -> List[str]:
         """Return optional MariaDB packages installed on this node.
 
+        Includes packages removed by a previous upgrade that didn't finish.
         See MDB_EXTRA_PACKAGES and MDB_UNSUPPORTED_REPO_PACKAGES.
         """
         candidates = (
             MDB_EXTRA_PACKAGES.for_pkg_type(self.pkg_type)
             + MDB_UNSUPPORTED_REPO_PACKAGES.for_pkg_type(self.pkg_type)
         )
-        return get_installed_packages(candidates, self.pkg_type)
+        return get_installed_or_pending_packages(candidates, self.pkg_type)
 
     def resolve_target_mdb_version(self) -> str:
         """Return the concrete MariaDB target version.
@@ -285,6 +353,41 @@ class PackagesManager:
         )
         return {'installed': installed, 'unavailable': unavailable}
 
+    def _install_extra_packages(
+        self, package_names: List[str], *, precheck: bool = True
+    ) -> List[str]:
+        """Install optional packages at the target MariaDB version.
+
+        If they can't be installed together, install them one by one, so a
+        single broken package doesn't affect the others.
+
+        :return: packages that failed to install
+        """
+        def _install(names: List[str]):
+            if precheck:
+                self.install_packages(names, self.mdb_version, dry_run=True)
+            self.install_packages(names, self.mdb_version)
+
+        if not package_names:
+            return []
+        try:
+            _install(package_names)
+            return []
+        except CMAPIBasicError:
+            if len(package_names) == 1:
+                return list(package_names)
+            logging.warning(
+                'Failed to install optional MariaDB packages together, '
+                'trying one by one.'
+            )
+        failed = []
+        for name in package_names:
+            try:
+                _install([name])
+            except CMAPIBasicError:
+                failed.append(name)
+        return failed
+
     def upgrade_mdb_and_mcs(
         self, *, precheck: bool = True,
         ignore_unavailable_extras: bool = False,
@@ -298,15 +401,19 @@ class PackagesManager:
         Optional MariaDB packages (MDB_EXTRA_PACKAGES,
         MDB_UNSUPPORTED_REPO_PACKAGES) installed on the node are detected
         before anything is removed, because most of them depend on the server
-        package and get removed with it. They are reinstalled at the target
-        MariaDB version right after the server.
+        package and get removed with it. The list is saved to disk until the
+        upgrade is finished, so a retry after a failure still knows it.
+        They are reinstalled at the target MariaDB version as the last step.
+        A failure there doesn't fail the upgrade: MariaDB and Columnstore are
+        already upgraded at this point.
 
         :param precheck: when True, simulate remove/install before real actions
         :param ignore_unavailable_extras: when True, optional packages missing
-            from the repo at the target version are skipped with a warning
+            from the repo at the target version are removed with a warning
             instead of failing the upgrade before anything is removed
-        :return: dict with 'extra_packages' (reinstalled) and
-            'skipped_extra_packages' lists
+        :return: dict with 'extra_packages' (reinstalled),
+            'skipped_extra_packages' (removed, not in the repo) and
+            'failed_extra_packages' (failed to reinstall) lists
         """
         extras = self.get_installed_extra_packages()
         skipped: List[str] = []
@@ -323,9 +430,11 @@ class PackagesManager:
                     raise CMAPIBasicError(
                         f'{message} Nothing was changed on this node.'
                     )
-                logging.warning('%s They will be removed and skipped.', message)
+                logging.warning('%s They will be removed and not reinstalled.', message)
                 skipped = unavailable
                 extras = [pkg for pkg in extras if pkg not in unavailable]
+        if extras:
+            save_pending_extra_packages(extras)
 
         # Simulate removals - fail fast if not possible
         if precheck:
@@ -336,6 +445,13 @@ class PackagesManager:
         if precheck:
             self.remove_package(self.mdb_pkg_name, dry_run=True)
         self.remove_package(self.mdb_pkg_name)
+
+        # Packages that don't depend on the server are still installed here.
+        # Don't leave them at the old version.
+        for name in get_installed_packages(skipped, self.pkg_type):
+            if precheck:
+                self.remove_package(name, dry_run=True)
+            self.remove_package(name)
 
         if precheck:
             # Simulate cleaning up any orphaned dependencies
@@ -350,17 +466,23 @@ class PackagesManager:
         # install mdb
         self.install_package(self.mdb_pkg_name, self.mdb_version)
 
-        if extras:
-            if precheck:
-                self.install_packages(extras, self.mdb_version, dry_run=True)
-            self.install_packages(extras, self.mdb_version)
-
         if precheck:
             # Simulate mcs install
             self.install_package(self.mcs_pkg_name, self.mcs_version, dry_run=True)
         # install mcs
         self.install_package(self.mcs_pkg_name, self.mcs_version)
-        return {'extra_packages': extras, 'skipped_extra_packages': skipped}
+
+        failed = self._install_extra_packages(extras, precheck=precheck)
+        if failed:
+            logging.error(
+                'Failed to reinstall optional MariaDB packages: %s', failed
+            )
+        clear_pending_extra_packages()
+        return {
+            'extra_packages': [pkg for pkg in extras if pkg not in failed],
+            'skipped_extra_packages': skipped,
+            'failed_extra_packages': failed,
+        }
 
     def _backup_columnstore_cnf(self):
         """Rename columnstore.cnf to .bak if it still exists after removal.

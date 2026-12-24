@@ -23,7 +23,9 @@ from cmapi_server.constants import (
     get_pkg_type,
 )
 from cmapi_server.exceptions import CMAPIBasicError
-from cmapi_server.managers.upgrade.packages import get_installed_packages
+from cmapi_server.managers.upgrade.packages import (
+    get_installed_or_pending_packages,
+)
 from cmapi_server.managers.upgrade.utils import ComparableVersion
 from cmapi_server.process_dispatchers.base import BaseDispatcher
 
@@ -499,7 +501,7 @@ class MariaDBESRepoManager:
         Otherwise the repo is not added: the missing packages are reported
         by the extra packages check later.
         """
-        installed = get_installed_packages(
+        installed = get_installed_or_pending_packages(
             MDB_UNSUPPORTED_REPO_PACKAGES.for_pkg_type(self.pkg_type),
             self.pkg_type,
         )
