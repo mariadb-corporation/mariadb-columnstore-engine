@@ -208,17 +208,63 @@ static MYSQL_THDVAR_ULONGLONG(cache_flush_threshold, PLUGIN_VAR_RQCMDARG,
                               "Threshold on the number of rows in the cache to trigger a flush", NULL, NULL,
                               500000, 1, 1000000000, 1);
 
-static MYSQL_THDVAR_STR(cmapi_host, PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_MEMALLOC, "CMAPI host", NULL, NULL,
+// columnstore_dataload() sends the server's own credentials (the CMAPI key from cmapi_server.conf and
+// the global S3 key and secret) to the address built from cmapi_host, cmapi_port and cmapi_version.
+// So changing any of them, even for a session only, needs the same privilege as the restricted session
+// variables of the server. cmapi_version is a part of the URL path and could select another endpoint.
+static bool cmapi_address_access_denied(THD* thd)
+{
+  return check_global_access(thd, PRIV_SET_RESTRICTED_SESSION_SYSTEM_VARIABLE);
+}
+
+static int check_cmapi_address_str(THD* thd, st_mysql_sys_var* /*var*/, void* save, st_mysql_value* value)
+{
+  if (cmapi_address_access_denied(thd))
+    return 1;
+
+  char buff[STRING_BUFFER_USUAL_SIZE];
+  int length = sizeof(buff);
+  const char* str = value->val_str(value, buff, &length);
+
+  if (!str)
+    return 1;
+
+  str = thd->strmake(str, length);
+  *static_cast<const char**>(save) = str;
+  return str ? 0 : 1;
+}
+
+static constexpr unsigned long long CMAPI_PORT_MIN = 100;
+static constexpr unsigned long long CMAPI_PORT_MAX = 65535;
+
+// A custom check function replaces the range check of the server, so the range is checked here.
+static int check_cmapi_port(THD* thd, st_mysql_sys_var* /*var*/, void* save, st_mysql_value* value)
+{
+  if (cmapi_address_access_denied(thd))
+    return 1;
+
+  long long port;
+
+  if (value->val_int(value, &port) || port < (long long)CMAPI_PORT_MIN || port > (long long)CMAPI_PORT_MAX)
+    return 1;
+
+  *static_cast<unsigned long long*>(save) = port;
+  return 0;
+}
+
+static MYSQL_THDVAR_STR(cmapi_host, PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_MEMALLOC, "CMAPI host",
+                        check_cmapi_address_str, NULL,
                         "https://localhost");
 
-static MYSQL_THDVAR_STR(cmapi_version, PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_MEMALLOC, "CMAPI version", NULL, NULL,
-                        "0.4.0");
+static MYSQL_THDVAR_STR(cmapi_version, PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_MEMALLOC, "CMAPI version",
+                        check_cmapi_address_str, NULL, "0.4.0");
 
 static MYSQL_THDVAR_STR(cmapi_key, PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_MEMALLOC, "CMAPI key", NULL, NULL, "");
 static MYSQL_THDVAR_STR(pron, PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_MEMALLOC, "Debug options json dictionary",
                         NULL, NULL, "");
 
-static MYSQL_THDVAR_ULONGLONG(cmapi_port, PLUGIN_VAR_NOCMDOPT, "CMAPI port", NULL, NULL, 8640, 100, 65356, 1);
+static MYSQL_THDVAR_ULONGLONG(cmapi_port, PLUGIN_VAR_NOCMDOPT, "CMAPI port", check_cmapi_port, NULL, 8640,
+                              CMAPI_PORT_MIN, CMAPI_PORT_MAX, 1);
 
 static MYSQL_THDVAR_STR(s3_key, PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_MEMALLOC, "S3 Authentication Key", NULL,
                         NULL, "");

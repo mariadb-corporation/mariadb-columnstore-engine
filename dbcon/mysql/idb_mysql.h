@@ -72,6 +72,7 @@ enum struct trilean {};
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "sql_plugin.h"
+#include "sql_acl.h"
 #include "sql_table.h"
 #include "sql_select.h"
 #include "mysqld_error.h"
