@@ -150,6 +150,7 @@ DELIMITER ;
 
 DELIMITER $$
 CREATE OR REPLACE PROCEDURE queryacc.with_queryacc(IN query TEXT)
+SQL SECURITY INVOKER
 BEGIN
   DECLARE old_settings TEXT;
   SET old_settings = enable_queryacc();
