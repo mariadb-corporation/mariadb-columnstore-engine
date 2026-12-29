@@ -538,6 +538,50 @@ std::string ha_mcs_impl_droppartitions_(execplan::CalpontSystemCatalog::TableNam
   return msg;
 }
 
+namespace
+{
+// True if the current user holds `acl` on schema.table. On failure the server
+// has already raised its access-denied error, so the caller only has to return.
+bool hasTablePrivilege(THD* thd, privilege_t acl, const string& schema, const string& table)
+{
+  if (!thd)
+    return false;
+  LEX_CSTRING db = {schema.c_str(), schema.length()};
+  LEX_CSTRING tbl = {table.c_str(), table.length()};
+  TABLE_LIST tl;
+  tl.init_one_table(&db, &tbl, nullptr, acl == SELECT_ACL ? TL_READ : TL_WRITE);
+  return !check_table_access(thd, acl, &tl, false, 1, false);
+}
+
+// The CAL{DROP,DISABLE,ENABLE}PARTITIONSBYVALUE argument lists are
+// ([schema,] table, column, min, max). Checks DELETE on the table they name.
+// With no schema given and no current database there is no table to check:
+// partitionByValue_common() reports that error itself, so let it through.
+bool hasDeletePrivilegeByValue(THD* thd, UDF_ARGS* args)
+{
+  string schema, table;
+
+  if (!thd)
+    return false;
+
+  if (args->arg_count == 5)
+  {
+    schema = (char*)(args->args[0]);
+    table = (char*)(args->args[1]);
+  }
+  else
+  {
+    if (!thd->db.length)
+      return true;
+
+    schema = thd->db.str;
+    table = (char*)(args->args[0]);
+  }
+
+  return hasTablePrivilege(thd, DELETE_ACL, schema, table);
+}
+}  // namespace
+
 extern "C"
 {
   /**
@@ -606,6 +650,14 @@ extern "C"
         table = (char*)(args->args[0]);
         column = (char*)(args->args[1]);
       }
+
+      // CALSHOWPARTITIONS exposes column min/max values, so require SELECT on the table.
+      if (!hasTablePrivilege(current_thd, SELECT_ACL, schema, table))
+      {
+        *length = 0;
+        return result;
+      }
+
       if (lower_case_table_names)
       {
         boost::algorithm::to_lower(schema);
@@ -761,6 +813,14 @@ extern "C"
       parsePartitionString(args, 1, partitionNums, errMsg, tableName);
     }
 
+    // Dropping, disabling and enabling partitions changes the table's data,
+    // so require DELETE on it.
+    if (!hasTablePrivilege(current_thd, DELETE_ACL, tableName.schema, tableName.table))
+    {
+      *length = 0;
+      return result;
+    }
+
     if (errMsg.empty())
       errMsg = ha_mcs_impl_markpartitions_(tableName, partitionNums);
 
@@ -840,6 +900,14 @@ extern "C"
       parsePartitionString(args, 1, partitionNums, errMsg, tableName);
     }
 
+    // Dropping, disabling and enabling partitions changes the table's data,
+    // so require DELETE on it.
+    if (!hasTablePrivilege(current_thd, DELETE_ACL, tableName.schema, tableName.table))
+    {
+      *length = 0;
+      return result;
+    }
+
     if (errMsg.empty())
       errMsg = ha_mcs_impl_restorepartitions_(tableName, partitionNums);
 
@@ -897,6 +965,7 @@ extern "C"
     string errMsg;
     set<LogicalPartition> partSet;
 
+    // Dropping partitions destroys data outside the normal DROP/ALTER
     if (args->arg_count == 3)
     {
       tableName.schema = args->args[0];
@@ -917,6 +986,14 @@ extern "C"
 
       tableName.schema = current_thd->db.str;
       parsePartitionString(args, 1, partSet, errMsg, tableName);
+    }
+
+    // Dropping, disabling and enabling partitions changes the table's data,
+    // so require DELETE on it.
+    if (!hasTablePrivilege(current_thd, DELETE_ACL, tableName.schema, tableName.table))
+    {
+      *length = 0;
+      return result;
     }
 
     if (errMsg.empty())
@@ -961,6 +1038,18 @@ extern "C"
         err = true;
     }
 
+    if (!err)
+    {
+      for (uint32_t i = 0; i < args->arg_count; ++i)
+      {
+        if (!args->args[i])
+        {
+          err = true;
+          break;
+        }
+      }
+    }
+
     if (err)
     {
       string msg = "\nusage: CALDROPPARTITIONSBYVALUE (['schema'], 'table', 'column', 'min', 'max')";
@@ -979,9 +1068,16 @@ extern "C"
   const char* caldroppartitionsbyvalue(UDF_INIT* /*initid*/, UDF_ARGS* args, char* result,
                                        unsigned long* length, char* /*is_null*/, char* /*error*/)
   {
+    if (!hasDeletePrivilegeByValue(current_thd, args))
+    {
+      *length = 0;
+      return result;
+    }
+
     string msg;
     CalpontSystemCatalog::TableName tableName;
     set<LogicalPartition> partSet;
+
     partitionByValue_common(args, msg, tableName, partSet, "calDropPartitionsByValue");
 
     if (!msg.empty())
@@ -1028,9 +1124,21 @@ extern "C"
         err = true;
     }
 
+    if (!err)
+    {
+      for (uint32_t i = 0; i < args->arg_count; ++i)
+      {
+        if (!args->args[i])
+        {
+          err = true;
+          break;
+        }
+      }
+    }
+
     if (err)
     {
-      strcpy(message, "\nusage: CALDISABLEPARTITIONS (['schema'], 'table', 'column', 'min', 'max')");
+      strcpy(message, "\nusage: CALDISABLEPARTITIONSBYVALUE (['schema'], 'table', 'column', 'min', 'max')");
       return 1;
     }
 
@@ -1042,6 +1150,12 @@ extern "C"
   const char* caldisablepartitionsbyvalue(UDF_INIT* /*initid*/, UDF_ARGS* args, char* result,
                                           unsigned long* length, char* /*is_null*/, char* /*error*/)
   {
+    if (!hasDeletePrivilegeByValue(current_thd, args))
+    {
+      *length = 0;
+      return result;
+    }
+
     string msg;
     set<LogicalPartition> partSet;
     CalpontSystemCatalog::TableName tableName;
@@ -1090,6 +1204,18 @@ extern "C"
         err = true;
     }
 
+    if (!err)
+    {
+      for (uint32_t i = 0; i < args->arg_count; ++i)
+      {
+        if (!args->args[i])
+        {
+          err = true;
+          break;
+        }
+      }
+    }
+
     if (err)
     {
       strcpy(message, "\nusage: CALENABLEPARTITIONSBYVALUE (['schema'], 'table', 'column', 'min', 'max')");
@@ -1104,6 +1230,12 @@ extern "C"
   const char* calenablepartitionsbyvalue(UDF_INIT* /*initid*/, UDF_ARGS* args, char* result,
                                          unsigned long* length, char* /*is_null*/, char* /*error*/)
   {
+    if (!hasDeletePrivilegeByValue(current_thd, args))
+    {
+      *length = 0;
+      return result;
+    }
+
     string msg;
     set<LogicalPartition> partSet;
     CalpontSystemCatalog::TableName tableName;
@@ -1146,6 +1278,18 @@ extern "C"
           args->arg_type[2] != STRING_RESULT || args->arg_type[3] != STRING_RESULT ||
           args->arg_type[4] != STRING_RESULT)
         err = true;
+    }
+
+    if (!err)
+    {
+      for (uint32_t i = 0; i < args->arg_count; ++i)
+      {
+        if (!args->args[i])
+        {
+          err = true;
+          break;
+        }
+      }
     }
 
     if (err)
@@ -1206,6 +1350,13 @@ extern "C"
 
         table = (char*)(args->args[0]);
         column = (char*)(args->args[1]);
+      }
+
+      // CALSHOWPARTITIONSBYVALUE exposes column min/max values, so require SELECT on the table.
+      if (!hasTablePrivilege(current_thd, SELECT_ACL, schema, table))
+      {
+        *length = 0;
+        return result;
       }
 
       if (lower_case_table_names)
