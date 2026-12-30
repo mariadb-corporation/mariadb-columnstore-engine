@@ -1,0 +1,55 @@
+#
+# MCOL-6827: CALONLINEALTER requires the SUPER privilege.
+#
+--source ../include/have_columnstore.inc
+
+--disable_warnings
+DROP DATABASE IF EXISTS mcol_6827;
+DROP USER IF EXISTS 'mcs_nosuper'@'localhost';
+--enable_warnings
+
+CREATE DATABASE mcol_6827;
+USE mcol_6827;
+CREATE TABLE t1 (a INT) ENGINE=Columnstore;
+INSERT INTO t1 VALUES (1), (2), (3);
+
+let $func_exists=`SELECT COUNT(*) FROM mysql.func WHERE name='calonlinealter'`;
+
+--disable_query_log
+if (!$func_exists)
+{
+  CREATE FUNCTION calonlinealter RETURNS INTEGER SONAME "ha_columnstore.so";
+}
+--enable_query_log
+
+# Every privilege on the database, including ALTER, except SUPER.
+CREATE USER 'mcs_nosuper'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+GRANT ALL PRIVILEGES ON mcol_6827.* TO 'mcs_nosuper'@'localhost';
+
+--echo # Without SUPER the statement is refused and nothing is altered
+connect (con_nosuper, localhost, mcs_nosuper, Vagrant1|0000001, mcol_6827);
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SELECT calonlinealter('alter table t1 add column denied int;');
+connection default;
+disconnect con_nosuper;
+SELECT COUNT(*) AS denied_column FROM information_schema.columns
+  WHERE table_schema = 'mcol_6827' AND table_name = 't1' AND column_name = 'denied';
+
+--echo # root has SUPER
+SELECT calonlinealter('alter table t1 add column allowed int;') AS root_alter;
+SELECT COUNT(*) AS allowed_column_cs FROM calpontsys.syscolumn
+  WHERE schema = 'mcol_6827' AND tablename = 't1' AND columnname = 'allowed';
+ALTER TABLE t1 ADD COLUMN allowed INT COMMENT 'schema sync only';
+SELECT COUNT(*) AS allowed_column FROM information_schema.columns
+  WHERE table_schema = 'mcol_6827' AND table_name = 't1' AND column_name = 'allowed';
+SELECT COUNT(*) FROM t1;
+
+# Cleanup
+--disable_query_log
+if (!$func_exists)
+{
+  DROP FUNCTION calonlinealter;
+}
+--enable_query_log
+DROP USER 'mcs_nosuper'@'localhost';
+DROP DATABASE mcol_6827;
