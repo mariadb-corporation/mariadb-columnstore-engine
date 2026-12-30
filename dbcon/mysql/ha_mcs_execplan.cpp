@@ -1671,7 +1671,7 @@ bool buildPredicateItem(Item_func* ifp, gp_walk_info* gwip)
       }
     }
   }
-  /*else if (ifp->functype() == Item_func::MULT_EQUAL_FUNC)
+  else if (ifp->functype() == Item_func::MULT_EQUAL_FUNC)
   {
       Item_equal *cur_item_eq = (Item_equal*)ifp;
       Item *lhs_item, *rhs_item;
@@ -1701,8 +1701,12 @@ bool buildPredicateItem(Item_func* ifp, gp_walk_info* gwip)
               ParseTree* pt = new ParseTree(sf);
               gwip->ptWorkStack.push(pt);
           }
+          else
+          {
+              delete sf;
+          }
       }
-  }*/
+  }
   else if (ifp->functype() == Item_func::EQUAL_FUNC)
   {
     // Convert "a <=> b" to (a = b OR (a IS NULL AND b IS NULL))"
