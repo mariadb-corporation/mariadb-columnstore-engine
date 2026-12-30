@@ -294,6 +294,7 @@ $ mcs install_es [OPTIONS]
 * `--ignore-mismatch`: Proceed even if nodes report different installed package versions (use majority as baseline).
 * `--skip-cmapi`: Skip CMAPI upgrade/install entirely. Use when CMAPI does not need to be updated (e.g. custom/latest CMAPI version already installed).
 * `--allow-cmapi-downgrade`: Allow CMAPI to be downgraded when performing a downgrade. By default, CMAPI will NOT be downgraded to prevent meeting an already fixed issues and loss the new features.
+* `--ignore-unavailable-extras`: Proceed even if some installed optional MariaDB packages (e.g. MariaDB-backup, MariaDB-s3-engine, MariaDB-test) are not available in the repository at the target version. Such packages are removed during the upgrade and NOT reinstalled; only a warning is shown.
 * `--help`: Show this message and exit.
 
 ## `mcs help-all`
