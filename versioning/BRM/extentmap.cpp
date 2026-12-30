@@ -1981,7 +1981,7 @@ void ExtentMap::save(const string& filename)
   // "Nothing has ever been published" rather than a size counter: the counter
   // is maintained by writers and is of no use to a reader, while the published
   // id is the one thing that says whether there is an extent map at all.
-  if (fPExtMapRBTreeImpl->currentId() == 0)
+  if (fPExtMapRBTreeImpl->currentId() == 0 || fExtentMapRBTree->size() == 0)
   {
     log("ExtentMap::save(): got request to save an empty BRM");
     throw runtime_error("ExtentMap::save(): got request to save an empty BRM");

@@ -329,7 +329,9 @@ int main(int argc, char* argv[])
     else
       cerr << cmd << endl;
 
-    cmd = "save_brm";
+    // dbbuilder runs as whoever started it (root in a container); its BRM
+    // segments already belong to that user, so don't let save_brm refuse.
+    cmd = "save_brm --no-check-user";
 
     if (canWrite)
     {

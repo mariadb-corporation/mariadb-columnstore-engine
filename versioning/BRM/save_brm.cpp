@@ -45,18 +45,57 @@ using namespace idbdatafile;
 using namespace BRM;
 
 #include "configcpp.h"
+#include "processuser.h"
+
+#include <boost/program_options.hpp>
+namespace po = boost::program_options;
 
 int main(int argc, char** argv)
 {
+  string prefix, currentFilename;
+
+  po::options_description desc("usage: save_brm [options] [prefix]\n"
+                               "   Saves the BRM shared memory to prefix_* files.\n"
+                               "   prefix defaults to SystemConfig/DBRMRoot\n\n"
+                               "Options");
+  desc.add_options()("help,h", "Display this help.");
+  utils::addNoCheckUserOption(desc);
+
+  po::options_description hidden;
+  hidden.add_options()("prefix", po::value<string>(&prefix));
+  po::options_description all;
+  all.add(desc).add(hidden);
+
+  po::positional_options_description pos;
+  pos.add("prefix", 1);
+
+  po::variables_map vm;
+
+  try
+  {
+    po::store(po::command_line_parser(argc, argv).options(all).positional(pos).run(), vm);
+    po::notify(vm);
+  }
+  catch (po::error& e)
+  {
+    cerr << "save_brm: " << e.what() << endl << desc << endl;
+    return 1;
+  }
+
+  if (vm.count("help"))
+  {
+    cout << desc << endl;
+    return 0;
+  }
+
+  utils::requireDefaultUser(vm.count("no-check-user"), argv[0]);
+
   BlockResolutionManager brm;
   config::Config* config = config::Config::makeConfig();
   int err;
-  string prefix, currentFilename;
   IDBDataFile* currentFile = NULL;
 
-  if (argc > 1)
-    prefix = argv[1];
-  else
+  if (prefix.empty())
   {
     prefix = config->getConfig("SystemConfig", "DBRMRoot");
 

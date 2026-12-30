@@ -242,7 +242,7 @@ class ContainerDispatcher(BaseDispatcher):
             )
             with open(savebrm_logpath, 'a', encoding='utf-8') as savebrm_logfh:
                 success, _ = cls.exec_command(
-                    savebrm_path, stdout=savebrm_logfh
+                    f'{savebrm_path} --no-check-user', stdout=savebrm_logfh
                 )
             if not success:
                 logger.error('Error while saving BRM.')
