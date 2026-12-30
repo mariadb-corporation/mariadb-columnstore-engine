@@ -465,12 +465,14 @@ extern "C"
 
   my_bool viewtablelock_init(UDF_INIT* initid, UDF_ARGS* args, char* message, const char* funcname)
   {
-    if (args->arg_count == 2 && (args->arg_type[0] != STRING_RESULT || args->arg_type[1] != STRING_RESULT))
+    if (args->arg_count == 2 &&
+        (args->arg_type[0] != STRING_RESULT || args->arg_type[1] != STRING_RESULT ||
+         args->args[0] == nullptr || args->args[1] == nullptr))
     {
       snprintf(message, MYSQL_ERRMSG_SIZE, "%s() requires two string arguments", funcname);
       return 1;
     }
-    else if ((args->arg_count == 1) && (args->arg_type[0] != STRING_RESULT))
+    else if ((args->arg_count == 1) && (args->arg_type[0] != STRING_RESULT || args->args[0] == nullptr))
     {
       snprintf(message, MYSQL_ERRMSG_SIZE, "%s() requires one string argument", funcname);
       return 1;
@@ -488,8 +490,15 @@ extern "C"
 
     initid->maybe_null = 1;
     initid->max_length = 255;
+    initid->ptr = nullptr;
 
     return 0;
+  }
+
+  void viewtablelock_deinit(UDF_INIT* initid)
+  {
+    delete[] initid->ptr;
+    initid->ptr = nullptr;
   }
 
   my_bool mcsviewtablelock_init(UDF_INIT* initid, UDF_ARGS* args, char* message)
@@ -497,7 +506,7 @@ extern "C"
     return viewtablelock_init(initid, args, message, "MCSVIEWTABLELOCK");
   }
 
-  const char* mcsviewtablelock(UDF_INIT* /*initid*/, UDF_ARGS* args, char* result, unsigned long* length,
+  const char* mcsviewtablelock(UDF_INIT* initid, UDF_ARGS* args, char* result, unsigned long* length,
                                char* /*is_null*/, char* /*error*/)
   {
     THD* thd = current_thd;
@@ -546,14 +555,27 @@ extern "C"
     }
 
     std::string lockinfo = ha_mcs_impl_viewtablelock(*ci, tableName);
+    size_t li_len = lockinfo.length() + 1; // including trailing '\0'
 
-    memcpy(result, lockinfo.c_str(), lockinfo.length());
-    *length = lockinfo.length();
-    return result;
+    if (li_len <= *length)
+    {
+      memcpy(result, lockinfo.c_str(), li_len);
+      *length = li_len - 1;
+      return result;
+    }
+    else
+    {
+      delete[] initid->ptr;
+      initid->ptr = new char[li_len];
+      memcpy(initid->ptr, lockinfo.c_str(), li_len);
+      *length = li_len - 1;
+      return initid->ptr;
+    }
   }
 
-  void mcsviewtablelock_deinit(UDF_INIT* /*initid*/)
+  void mcsviewtablelock_deinit(UDF_INIT* initid)
   {
+    return viewtablelock_deinit(initid);
   }
 
   my_bool calviewtablelock_init(UDF_INIT* initid, UDF_ARGS* args, char* message)
@@ -567,8 +589,9 @@ extern "C"
     return mcsviewtablelock(initid, args, result, length, is_null, error);
   }
 
-  void calviewtablelock_deinit(UDF_INIT* /*initid*/)
+  void calviewtablelock_deinit(UDF_INIT* initid)
   {
+    return viewtablelock_deinit(initid);
   }
 
   my_bool cleartablelock_init(UDF_INIT* initid, UDF_ARGS* args, char* message, const char* funcname)
