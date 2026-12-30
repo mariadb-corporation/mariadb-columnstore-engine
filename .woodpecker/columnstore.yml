@@ -69,17 +69,23 @@ steps:
       SERVER_REF: "10.6-enterprise"
       SERVER_REMOTE: *server_remote
       SERVER_SHA: "10.6-enterprise"
+    secrets: [ mdbe_ssh_private_key ]    
     commands:
-      - echo "$SERVER_REF"
-      - echo "$SERVER_REMOTE"
+      - echo "running on $${CI_SYSTEM_NAME}"
+      - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+      - printf '%s\n' "$${MDBE_SSH_PRIVATE_KEY}" > ~/.ssh/id_rsa && chmod 600 ~/.ssh/id_rsa
+      - ssh-keyscan -H github.com >> ~/.ssh/known_hosts
+      - export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o BatchMode=yes"
+      - git config --global --unset-all url."https://github.com/".insteadOf || true
+      - git config --global url."git@github.com:".insteadOf "https://github.com/"
       - mkdir -p /mdb/verylongdirnameforverystrangecpackbehavior && cd /mdb/verylongdirnameforverystrangecpackbehavior
-      - 'git config --global url."https://github.com/".insteadOf git@github.com:'
-      - 'git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none clone --recurse-submodules --depth 200 --branch "$SERVER_REF" "$SERVER_REMOTE" .'
-      - git reset --hard "$SERVER_SHA"
+      - git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none clone --recurse-submodules --depth 200 --branch "$${SERVER_REF}" "$${SERVER_REMOTE}" .
+      - git reset --hard "$${SERVER_SHA}"
       - git rev-parse --abbrev-ref HEAD && git rev-parse HEAD
       - git config cmake.update-submodules no
       - rm -rf storage/columnstore/columnstore
       - cp -r /woodpecker/src /mdb/verylongdirnameforverystrangecpackbehavior/storage/columnstore/columnstore
+      - rm -f ~/.ssh/id_rsa
   - name: build
     image: ${IMG}
     depends_on: [clone-mdb]
