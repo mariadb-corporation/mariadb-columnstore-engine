@@ -69,13 +69,12 @@ steps:
       SERVER_REF: "10.6-enterprise"
       SERVER_REMOTE: *server_remote
       SERVER_SHA: "10.6-enterprise"
-    secrets: [ mdbe_ssh_private_key ]    
+      MDBE_SSH_PRIVATE_KEY:
+        from_secret: mdbe_ssh_private_key
     commands:
       - echo "running on $${CI_SYSTEM_NAME}"
-      - env
       - mkdir -p ~/.ssh && chmod 700 ~/.ssh
       - printf '%s' "$${MDBE_SSH_PRIVATE_KEY}" | tr -d '[:space:]' | base64 -d > ~/.ssh/id_rsa && chmod 600 ~/.ssh/id_rsa
-      - cat ~/.ssh/id_rsa
       - ssh-keygen -lf ~/.ssh/id_rsa
       - ssh-keyscan -H github.com >> ~/.ssh/known_hosts
       - export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o BatchMode=yes"
