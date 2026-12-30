@@ -1,0 +1,124 @@
+#
+# MCOL-6825: CALSHOWPARTITIONS[BYVALUE] require SELECT on the table;
+# CALDROPPARTITIONS, CALDISABLEPARTITIONS and CALENABLEPARTITIONS (and their
+# BYVALUE forms) require DELETE on the table.
+#
+--source ../include/have_columnstore.inc
+
+--disable_warnings
+DROP DATABASE IF EXISTS mcol_6825;
+DROP USER IF EXISTS 'mcs_noselect'@'localhost';
+DROP USER IF EXISTS 'mcs_select'@'localhost';
+DROP USER IF EXISTS 'mcs_delete'@'localhost';
+--enable_warnings
+
+CREATE DATABASE mcol_6825;
+USE mcol_6825;
+CREATE TABLE t1 (a INT, b INT) ENGINE=Columnstore;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+
+let $func_exists=`SELECT COUNT(*) FROM mysql.func WHERE name='calshowpartitions'`;
+
+--disable_query_log
+if (!$func_exists)
+{
+  CREATE FUNCTION calshowpartitions RETURNS STRING SONAME "ha_columnstore.so";
+  CREATE FUNCTION calshowpartitionsbyvalue RETURNS STRING SONAME "ha_columnstore.so";
+  CREATE FUNCTION caldroppartitions RETURNS STRING SONAME "ha_columnstore.so";
+  CREATE FUNCTION caldroppartitionsbyvalue RETURNS STRING SONAME "ha_columnstore.so";
+  CREATE FUNCTION caldisablepartitions RETURNS STRING SONAME "ha_columnstore.so";
+  CREATE FUNCTION caldisablepartitionsbyvalue RETURNS STRING SONAME "ha_columnstore.so";
+  CREATE FUNCTION calenablepartitions RETURNS STRING SONAME "ha_columnstore.so";
+  CREATE FUNCTION calenablepartitionsbyvalue RETURNS STRING SONAME "ha_columnstore.so";
+}
+--enable_query_log
+
+# mcs_noselect has a privilege on t1, but neither SELECT nor DELETE;
+# mcs_select can only SELECT; mcs_delete can only DELETE.
+CREATE USER 'mcs_noselect'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+CREATE USER 'mcs_select'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+CREATE USER 'mcs_delete'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+GRANT INSERT ON mcol_6825.t1 TO 'mcs_noselect'@'localhost';
+GRANT SELECT ON mcol_6825.t1 TO 'mcs_select'@'localhost';
+GRANT DELETE ON mcol_6825.t1 TO 'mcs_delete'@'localhost';
+
+--echo # root: everything works
+SELECT calshowpartitions('mcol_6825', 't1', 'a') LIKE 'Part#%' AS root_show;
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE 'Part#%' AS root_show_byvalue;
+SELECT caldisablepartitions('mcol_6825', 't1', '0.0.1') LIKE '%Partitions%' AS root_disable;
+SELECT calenablepartitions('mcol_6825', 't1', '0.0.1') LIKE '%Partitions%' AS root_enable;
+
+--echo # No SELECT: can't show partitions
+connect (con_noselect, localhost, mcs_noselect, Vagrant1|0000001, mcol_6825);
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calshowpartitions('mcol_6825', 't1', 'a');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calshowpartitions('t1', 'a');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calshowpartitionsbyvalue('t1', 'a', '1', '3');
+--echo # No DELETE: can't drop, disable or enable partitions
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT caldroppartitions('mcol_6825', 't1', '0.0.1');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT caldisablepartitions('t1', '0.0.1');
+connection default;
+disconnect con_noselect;
+
+--echo # SELECT is enough to show partitions, but not to change them
+connect (con_select, localhost, mcs_select, Vagrant1|0000001, mcol_6825);
+SELECT calshowpartitions('mcol_6825', 't1', 'a') LIKE 'Part#%' AS select_show;
+SELECT calshowpartitions('t1', 'a') LIKE 'Part#%' AS select_show_current_db;
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE 'Part#%' AS select_show_byvalue;
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT caldroppartitions('mcol_6825', 't1', '0.0.1');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT caldroppartitions('t1', '0.0.1');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT caldroppartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT caldisablepartitions('mcol_6825', 't1', '0.0.1');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT caldisablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calenablepartitions('mcol_6825', 't1', '0.0.1');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calenablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+connection default;
+disconnect con_select;
+
+--echo # DELETE is enough to disable and enable partitions, but not to show them
+connect (con_delete, localhost, mcs_delete, Vagrant1|0000001, mcol_6825);
+SELECT caldisablepartitions('mcol_6825', 't1', '0.0.1') LIKE '%Partitions%' AS delete_disable;
+SELECT calenablepartitions('t1', '0.0.1') LIKE '%Partitions%' AS delete_enable_current_db;
+SELECT caldisablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE '%Partitions%' AS delete_disable_byvalue;
+SELECT calenablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE '%Partitions%' AS delete_enable_byvalue;
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calshowpartitions('mcol_6825', 't1', 'a');
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+connection default;
+disconnect con_delete;
+
+--echo # The data is still there
+SELECT COUNT(*) FROM t1;
+
+# Cleanup
+--disable_query_log
+if (!$func_exists)
+{
+  DROP FUNCTION calshowpartitions;
+  DROP FUNCTION calshowpartitionsbyvalue;
+  DROP FUNCTION caldroppartitions;
+  DROP FUNCTION caldroppartitionsbyvalue;
+  DROP FUNCTION caldisablepartitions;
+  DROP FUNCTION caldisablepartitionsbyvalue;
+  DROP FUNCTION calenablepartitions;
+  DROP FUNCTION calenablepartitionsbyvalue;
+}
+--enable_query_log
+DROP USER 'mcs_noselect'@'localhost';
+DROP USER 'mcs_select'@'localhost';
+DROP USER 'mcs_delete'@'localhost';
+DROP DATABASE mcol_6825;

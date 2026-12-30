@@ -83,6 +83,8 @@ enum struct trilean {};
 #include "rpl_rli.h"
 #include "my_dbug.h"
 #include "sql_show.h"
+#include "sql_acl.h"
+#include "sql_parse.h"
 #if MYSQL_VERSION_ID >= 110406
 #include "opt_histogram_json.h"
 #else

@@ -1,0 +1,99 @@
+DROP DATABASE IF EXISTS mcol_6825;
+DROP USER IF EXISTS 'mcs_noselect'@'localhost';
+DROP USER IF EXISTS 'mcs_select'@'localhost';
+DROP USER IF EXISTS 'mcs_delete'@'localhost';
+CREATE DATABASE mcol_6825;
+USE mcol_6825;
+CREATE TABLE t1 (a INT, b INT) ENGINE=Columnstore;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+CREATE USER 'mcs_noselect'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+CREATE USER 'mcs_select'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+CREATE USER 'mcs_delete'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+GRANT INSERT ON mcol_6825.t1 TO 'mcs_noselect'@'localhost';
+GRANT SELECT ON mcol_6825.t1 TO 'mcs_select'@'localhost';
+GRANT DELETE ON mcol_6825.t1 TO 'mcs_delete'@'localhost';
+# root: everything works
+SELECT calshowpartitions('mcol_6825', 't1', 'a') LIKE 'Part#%' AS root_show;
+root_show
+1
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE 'Part#%' AS root_show_byvalue;
+root_show_byvalue
+1
+SELECT caldisablepartitions('mcol_6825', 't1', '0.0.1') LIKE '%Partitions%' AS root_disable;
+root_disable
+1
+SELECT calenablepartitions('mcol_6825', 't1', '0.0.1') LIKE '%Partitions%' AS root_enable;
+root_enable
+1
+# No SELECT: can't show partitions
+connect  con_noselect, localhost, mcs_noselect, Vagrant1|0000001, mcol_6825;
+SELECT calshowpartitions('mcol_6825', 't1', 'a');
+ERROR 42000: SELECT command denied to user 'mcs_noselect'@'localhost' for table `mcol_6825`.`t1`
+SELECT calshowpartitions('t1', 'a');
+ERROR 42000: SELECT command denied to user 'mcs_noselect'@'localhost' for table `mcol_6825`.`t1`
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+ERROR 42000: SELECT command denied to user 'mcs_noselect'@'localhost' for table `mcol_6825`.`t1`
+SELECT calshowpartitionsbyvalue('t1', 'a', '1', '3');
+ERROR 42000: SELECT command denied to user 'mcs_noselect'@'localhost' for table `mcol_6825`.`t1`
+# No DELETE: can't drop, disable or enable partitions
+SELECT caldroppartitions('mcol_6825', 't1', '0.0.1');
+ERROR 42000: DELETE command denied to user 'mcs_noselect'@'localhost' for table `mcol_6825`.`t1`
+SELECT caldisablepartitions('t1', '0.0.1');
+ERROR 42000: DELETE command denied to user 'mcs_noselect'@'localhost' for table `mcol_6825`.`t1`
+connection default;
+disconnect con_noselect;
+# SELECT is enough to show partitions, but not to change them
+connect  con_select, localhost, mcs_select, Vagrant1|0000001, mcol_6825;
+SELECT calshowpartitions('mcol_6825', 't1', 'a') LIKE 'Part#%' AS select_show;
+select_show
+1
+SELECT calshowpartitions('t1', 'a') LIKE 'Part#%' AS select_show_current_db;
+select_show_current_db
+1
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE 'Part#%' AS select_show_byvalue;
+select_show_byvalue
+1
+SELECT caldroppartitions('mcol_6825', 't1', '0.0.1');
+ERROR 42000: DELETE command denied to user 'mcs_select'@'localhost' for table `mcol_6825`.`t1`
+SELECT caldroppartitions('t1', '0.0.1');
+ERROR 42000: DELETE command denied to user 'mcs_select'@'localhost' for table `mcol_6825`.`t1`
+SELECT caldroppartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+ERROR 42000: DELETE command denied to user 'mcs_select'@'localhost' for table `mcol_6825`.`t1`
+SELECT caldisablepartitions('mcol_6825', 't1', '0.0.1');
+ERROR 42000: DELETE command denied to user 'mcs_select'@'localhost' for table `mcol_6825`.`t1`
+SELECT caldisablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+ERROR 42000: DELETE command denied to user 'mcs_select'@'localhost' for table `mcol_6825`.`t1`
+SELECT calenablepartitions('mcol_6825', 't1', '0.0.1');
+ERROR 42000: DELETE command denied to user 'mcs_select'@'localhost' for table `mcol_6825`.`t1`
+SELECT calenablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+ERROR 42000: DELETE command denied to user 'mcs_select'@'localhost' for table `mcol_6825`.`t1`
+connection default;
+disconnect con_select;
+# DELETE is enough to disable and enable partitions, but not to show them
+connect  con_delete, localhost, mcs_delete, Vagrant1|0000001, mcol_6825;
+SELECT caldisablepartitions('mcol_6825', 't1', '0.0.1') LIKE '%Partitions%' AS delete_disable;
+delete_disable
+1
+SELECT calenablepartitions('t1', '0.0.1') LIKE '%Partitions%' AS delete_enable_current_db;
+delete_enable_current_db
+1
+SELECT caldisablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE '%Partitions%' AS delete_disable_byvalue;
+delete_disable_byvalue
+1
+SELECT calenablepartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3') LIKE '%Partitions%' AS delete_enable_byvalue;
+delete_enable_byvalue
+1
+SELECT calshowpartitions('mcol_6825', 't1', 'a');
+ERROR 42000: SELECT command denied to user 'mcs_delete'@'localhost' for table `mcol_6825`.`t1`
+SELECT calshowpartitionsbyvalue('mcol_6825', 't1', 'a', '1', '3');
+ERROR 42000: SELECT command denied to user 'mcs_delete'@'localhost' for table `mcol_6825`.`t1`
+connection default;
+disconnect con_delete;
+# The data is still there
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+3
+DROP USER 'mcs_noselect'@'localhost';
+DROP USER 'mcs_select'@'localhost';
+DROP USER 'mcs_delete'@'localhost';
+DROP DATABASE mcol_6825;
