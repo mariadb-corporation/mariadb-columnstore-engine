@@ -2790,12 +2790,21 @@ int ha_mcs_impl_rename_table_(const char* from, const char* to, cal_connection_i
 
 extern "C"
 {
-  long long calonlinealter(UDF_INIT* /*initid*/, UDF_ARGS* args, char* /*is_null*/, char* /*error*/)
+  long long calonlinealter(UDF_INIT* /*initid*/, UDF_ARGS* args, char* /*is_null*/, char* error)
   {
-    string stmt(args->args[0], args->lengths[0]);
-
     string emsg;
     THD* thd = current_thd;
+
+    // CALONLINEALTER runs arbitrary DDL that is parsed by ColumnStore itself
+    // and so bypasses the server's per-table privilege checks. Make it an
+    // administrative operation. The server has raised the error on denial.
+    if (!thd || check_global_access(thd, SUPER_ACL, false))
+    {
+      *error = 1;
+      return 0;
+    }
+
+    string stmt = args->args[0] ? string(args->args[0], args->lengths[0]) : string{};
     string db("");
 
     if (thd->db.length)

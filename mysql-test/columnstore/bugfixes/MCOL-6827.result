@@ -1,0 +1,36 @@
+DROP DATABASE IF EXISTS mcol_6827;
+DROP USER IF EXISTS 'mcs_nosuper'@'localhost';
+CREATE DATABASE mcol_6827;
+USE mcol_6827;
+CREATE TABLE t1 (a INT) ENGINE=Columnstore;
+INSERT INTO t1 VALUES (1), (2), (3);
+CREATE USER 'mcs_nosuper'@'localhost' IDENTIFIED BY 'Vagrant1|0000001';
+GRANT ALL PRIVILEGES ON mcol_6827.* TO 'mcs_nosuper'@'localhost';
+# Without SUPER the statement is refused and nothing is altered
+connect  con_nosuper, localhost, mcs_nosuper, Vagrant1|0000001, mcol_6827;
+SELECT calonlinealter('alter table t1 add column denied int;');
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+connection default;
+disconnect con_nosuper;
+SELECT COUNT(*) AS denied_column FROM information_schema.columns
+WHERE table_schema = 'mcol_6827' AND table_name = 't1' AND column_name = 'denied';
+denied_column
+0
+# root has SUPER
+SELECT calonlinealter('alter table t1 add column allowed int;') AS root_alter;
+root_alter
+0
+SELECT COUNT(*) AS allowed_column_cs FROM calpontsys.syscolumn
+WHERE schema = 'mcol_6827' AND tablename = 't1' AND columnname = 'allowed';
+allowed_column_cs
+1
+ALTER TABLE t1 ADD COLUMN allowed INT COMMENT 'schema sync only';
+SELECT COUNT(*) AS allowed_column FROM information_schema.columns
+WHERE table_schema = 'mcol_6827' AND table_name = 't1' AND column_name = 'allowed';
+allowed_column
+1
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+3
+DROP USER 'mcs_nosuper'@'localhost';
+DROP DATABASE mcol_6827;
