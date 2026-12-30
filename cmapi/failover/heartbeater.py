@@ -11,8 +11,10 @@ class HeartBeater:
     areYouThereMsg = b'AYTM'
     yesIAmMsg = b'YIAM'
 
-    def __init__(self, config, history):
+    def __init__(self, config, history, health_check=None):
         self.config = config
+        # callable returning False when this node shouldn't answer heartbeats
+        self.health_check = health_check
         self.die = False
         self.history = history
         self.sequenceNum = 0
@@ -71,6 +73,12 @@ class HeartBeater:
                     'This node needs a config update.'
                 )
                 return
+            if not self._is_healthy():
+                self.logger.trace(
+                    f'Not answering "are you there?" from {remote[0]}, '
+                    'this node is unhealthy.'
+                )
+                return
             bname = name.encode('ascii')
             if len(bname) > 255:
                 bname = bname[:255]
@@ -82,6 +90,18 @@ class HeartBeater:
                 name = data[6:].decode('ascii')
                 self.logger.trace(f'Got "yes I am" from {name}')
                 self.history.gotHeartbeat(name, seq)
+
+    def _is_healthy(self):
+        if self.health_check is None:
+            return True
+        try:
+            return self.health_check()
+        except Exception:
+            self.logger.warning(
+                'Heartbeater: health check failed, answering anyway.',
+                exc_info=True
+            )
+            return True
 
     def send(self, msg, destaddr):
         self.sockMutex.acquire()
