@@ -73,7 +73,7 @@ steps:
     commands:
       - echo "running on $${CI_SYSTEM_NAME}"
       - mkdir -p ~/.ssh && chmod 700 ~/.ssh
-      - printf '%s\n' "$${MDBE_SSH_PRIVATE_KEY}" | tr -d '\r' > ~/.ssh/id_rsa && chmod 600 ~/.ssh/id_rsa
+      - printf '%s' "${MDBE_SSH_PRIVATE_KEY}" | tr -d '[:space:]' | base64 -d > ~/.ssh/id_rsa && chmod 600 ~/.ssh/id_rsa
       - ssh-keygen -lf ~/.ssh/id_rsa
       - ssh-keyscan -H github.com >> ~/.ssh/known_hosts
       - export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o BatchMode=yes"
