@@ -1,0 +1,30 @@
+CREATE USER mcol6780@localhost IDENTIFIED BY 'Mcs_Test-6780';
+# No privileges: the address can't be changed
+SET SESSION columnstore_cmapi_host='http://127.0.0.1';
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET SESSION columnstore_cmapi_port=12345;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET SESSION columnstore_cmapi_version='0.4.0/other';
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET STATEMENT columnstore_cmapi_host='http://127.0.0.1' FOR SELECT 1;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SELECT @@session.columnstore_cmapi_host = @@global.columnstore_cmapi_host AS host_same,
+@@session.columnstore_cmapi_port = @@global.columnstore_cmapi_port AS port_same,
+@@session.columnstore_cmapi_version = @@global.columnstore_cmapi_version AS version_same;
+host_same	port_same	version_same
+1	1	1
+# No privileges: own credentials can still be set
+SET SESSION columnstore_cmapi_key='k', columnstore_s3_key='k', columnstore_s3_secret='s', columnstore_s3_region='r';
+# SUPER: the address can be changed, values are validated
+SET SESSION columnstore_cmapi_host='http://127.0.0.1', columnstore_cmapi_port=12345, columnstore_cmapi_version='0.4.1';
+SELECT @@session.columnstore_cmapi_host, @@session.columnstore_cmapi_port, @@session.columnstore_cmapi_version;
+@@session.columnstore_cmapi_host	@@session.columnstore_cmapi_port	@@session.columnstore_cmapi_version
+http://127.0.0.1	12345	0.4.1
+SET SESSION columnstore_cmapi_port=99;
+ERROR 42000: Variable 'columnstore_cmapi_port' can't be set to the value of '99'
+SET SESSION columnstore_cmapi_port=65536;
+ERROR 42000: Variable 'columnstore_cmapi_port' can't be set to the value of '65536'
+SET SESSION columnstore_cmapi_host=NULL;
+ERROR 42000: Variable 'columnstore_cmapi_host' can't be set to the value of 'NULL'
+SET SESSION columnstore_cmapi_host=DEFAULT, columnstore_cmapi_port=DEFAULT, columnstore_cmapi_version=DEFAULT;
+DROP USER mcol6780@localhost;
