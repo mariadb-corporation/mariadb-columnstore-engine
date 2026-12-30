@@ -430,6 +430,7 @@ class RowAggStorage
   uint64_t fRandom = 0xc4ceb9fe1a85ec53ULL;  // initial integer to set PRNG up
   DiskAggLogPtr fLog;
   bool fSpilled{false};
+  std::optional<allocators::CountingAllocator<RGDataBufType>> allocator{};
 };
 
 }  // namespace rowgroup
